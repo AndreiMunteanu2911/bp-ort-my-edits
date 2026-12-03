@@ -42,7 +42,7 @@ void function Init_botSetup()
 	AddCallback_GameStateEnter( eGameState.Prematch, EndPrivateBotFill )
 	AddCallback_GameStateEnter( eGameState.WinnerDetermined, EndPrivateBotFill )
 	AddCallback_GameStateEnter( eGameState.SwitchingSides, EndPrivateBotFill )
-	AddCallback_GameStateEnter( eGameState.Postmatch, EndPrivateBotFill )
+	AddCallback_GameStateEnter( eGameState.Postmatch, FinishPrivateBotMatch )
 	AddCallback_OnClientConnected( DecideTeamBots )
 	AddCallback_OnClientConnected( TrySpawnOpeningRoundBot )
 	AddCallback_OnClientConnected( MaybeRunTask )
@@ -113,6 +113,14 @@ void function EndPrivateBotFill()
 {
 	SetPrivateBotFill( 0 )
 	file.openingTitanFillUntil = 0.0
+}
+
+void function FinishPrivateBotMatch()
+{
+	EndPrivateBotFill()
+	// Direct rotation skips the lobby that normally marks the next map as private.
+	BotRecordPrivateLobby( ( file.launchedFromPrivateLobby || IsPrivateMatch() )
+		&& !GetConVarBool( "ns_should_return_to_lobby" ) )
 }
 
 void function TrySpawnOpeningRoundBot( entity bot )
