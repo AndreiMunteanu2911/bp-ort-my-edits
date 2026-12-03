@@ -31,17 +31,24 @@ mod cli;
 mod debug;
 
 pub const UNPACK: &str = "vpk";
-pub const UNPACK_MERGED: &str = "vpk_merged";
 pub const UNPACK_COMMON: &str = "common_vpk";
 
 #[derive(Resource, Clone, PartialEq)]
 pub struct EarlyExit(bool);
 
-pub struct VPKDirReader(PathBuf);
+pub struct VPKDirReader {
+    map: PathBuf,
+    common: PathBuf,
+}
 
 impl VPKReader for VPKDirReader {
     fn read_vpk_file(&self, path: &Path) -> Result<Vec<u8>, std::io::Error> {
-        std::fs::read(self.0.join(path))
+        match std::fs::read(self.map.join(path)) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                std::fs::read(self.common.join(path))
+            }
+            result => result,
+        }
     }
 }
 
@@ -66,8 +73,6 @@ fn main() -> anyhow::Result<()> {
         .to_string();
 
     // put a file to indicate what vpk is open then clean the vpk dir if we are opening another vpk
-    std::fs::create_dir_all(vpk_dir.join(UNPACK_MERGED))
-        .context("tried creating merged unpack dir")?;
     {
         std::fs::create_dir_all(vpk_dir.join(UNPACK)).context("tried creating unpack dir wow")?;
         _ = File::create_new(&vpk_name_magic);
@@ -81,7 +86,7 @@ fn main() -> anyhow::Result<()> {
 
     if !vpk_dir.join(UNPACK_COMMON).is_dir() {
         let lumps = (0..128).flat_map(|i| ["--exclude-bsp-lump".to_string(), i.to_string()]);
-        Command::new("tf2-vpkunpack")
+        let status = Command::new("tf2-vpkunpack")
             .args(lumps)
             .arg("--exclude")
             .arg("*")
@@ -91,19 +96,13 @@ fn main() -> anyhow::Result<()> {
             .arg("maps/")
             .arg(vpk_dir.join(UNPACK_COMMON))
             .arg(game_dir.join("englishclient_mp_common.bsp.pak000_dir.vpk"))
-            .spawn()
-            .context("tried spawning the unpacking command")?
-            .wait_with_output()
+            .status()
             .context("tried unpacking common vpk")?;
-
-        std::fs::create_dir_all(vpk_dir.join(UNPACK_MERGED))
-            .context("tried creating merged dir")?;
-        copy_dir_all(vpk_dir.join(UNPACK_COMMON), vpk_dir.join(UNPACK_MERGED))
-            .context("tried merging common vpk")?;
+        anyhow::ensure!(status.success(), "common VPK extraction failed: {status}");
     }
 
     let bsp = if !vpk_dir.join(&map_name).with_extension("bsp").exists() && map_name != "mp_lobby" {
-        Command::new("tf2-vpkunpack")
+        let status = Command::new("tf2-vpkunpack")
             .arg("--exclude")
             .arg("*")
             .arg("--include")
@@ -112,16 +111,13 @@ fn main() -> anyhow::Result<()> {
             .arg("models")
             .arg(vpk_dir.join(UNPACK))
             .arg(game_dir.join(name))
-            .spawn()?
-            .wait_with_output()
+            .status()
             .context("tried unpacking vpks")?;
-
-        copy_dir_all(vpk_dir.join(UNPACK), vpk_dir.join(UNPACK_MERGED))
-            .context("tried merging vpks")?;
+        anyhow::ensure!(status.success(), "{map_name} VPK extraction failed: {status}");
 
         File::open(
             vpk_dir
-                .join(UNPACK_MERGED)
+                .join(UNPACK)
                 .join("maps")
                 .join(&map_name)
                 .with_extension("bsp"),
@@ -131,7 +127,7 @@ fn main() -> anyhow::Result<()> {
         std::fs::create_dir_all(vpk_dir.join(UNPACK)).context("tried creating unpack dir")?;
         File::open(
             vpk_dir
-                .join(UNPACK_MERGED)
+                .join(UNPACK_COMMON)
                 .join("maps")
                 .join("mp_lobby")
                 .with_extension("bsp"),
@@ -155,7 +151,10 @@ fn main() -> anyhow::Result<()> {
 
     let meshes = bspeater_lib::generate_meshes_from_bsp(
         bsp,
-        VPKDirReader(vpk_dir.join(UNPACK_MERGED)),
+        VPKDirReader {
+            map: vpk_dir.join(UNPACK),
+            common: vpk_dir.join(UNPACK_COMMON),
+        },
         &map_name,
     )?;
 
@@ -264,19 +263,4 @@ fn setup_wireframe(mut commands: Commands) {
         global: true,
         ..default()
     });
-}
-
-fn copy_dir_all(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> io::Result<()> {
-    use std::fs;
-    fs::create_dir_all(&dst)?;
-    for entry in fs::read_dir(src)? {
-        let entry = entry?;
-        let ty = entry.file_type()?;
-        if ty.is_dir() {
-            copy_dir_all(entry.path(), dst.as_ref().join(entry.file_name()))?;
-        } else {
-            fs::copy(entry.path(), dst.as_ref().join(entry.file_name()))?;
-        }
-    }
-    Ok(())
 }

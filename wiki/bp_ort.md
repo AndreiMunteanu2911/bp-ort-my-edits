@@ -118,3 +118,11 @@ Install the `cat_or_not.BotExtras` directory alongside the DLL under `R2Northsta
 ## Match rotation and OctBots navmeshes
 
 Northstar's `ns_should_return_to_lobby 0` uses the current playlist's built-in rotation. It follows playlist order and can fall back to the playlist's first mode and map when the current mode's list ends. The default `1` returns to the private lobby.
+
+OctBots caches generated maps under `R2Northstar/octnavs`. To prebuild the supported maps, close Northstar, put `tf2-vpkunpack` on PATH, and run the script below from the repository root after building `bspeater`. The script also checks `%LOCALAPPDATA%/bp-ort-tools` for the unpacker. It processes maps one at a time, skips existing nonempty cache files, and removes its extraction workspace after a successful batch.
+
+```powershell
+.\tools\prebuild-octbots-navmeshes.ps1 -GameDirectory "<Titanfall 2 folder>"
+```
+
+# TODO move this into sub categories
