@@ -47,7 +47,7 @@ pub fn run_bots_cmds(paused: bool) {
             .filter(|(_, client)| client.m_bFakePlayer)
             .filter_map(|(i, client)| {
                 let bot_player = player_by_index((i + 1) as i32).as_mut()?;
-                let handle = client.m_nHandle as usize - 1; // eh
+                let handle = (client.m_nHandle as usize).checked_sub(1)?;
 
                 // (server_functions.calc_origin)(
                 //     nudge_type::<&CBaseEntity>(bot_player),

@@ -7,7 +7,6 @@ use shared::utils::nudge_type;
 use crate::{
     bindings::{Action, CUserCmd},
     bots::{BotData, cmds_helper::CUserCmdHelper, cmds_utils::*},
-    utils::get_net_var,
 };
 
 pub(crate) fn battery_yoinker(
@@ -41,9 +40,8 @@ pub(crate) fn battery_yoinker(
     }
 
     let is_team = move |player: &CPlayer| -> bool { player.m_iTeamNum == team };
-    let maybe_rodeo_target = get_net_var(player, c"batteryCount", 191, helper.sv_funcs)
-        .and_then(|value| value.eq(&0).then_some(()))
-        .and_then(|_| {
+    let maybe_rodeo_target = (!local_data.carrying_battery)
+        .then(|| {
             distance_iterator(
                 &origin,
                 enemy_player_iterator(team, helper)
@@ -55,6 +53,7 @@ pub(crate) fn battery_yoinker(
             .reduce(|closer, other| if closer.0 < other.0 { other } else { closer })
             .map(|(_, player)| unsafe { *player.get_origin(v) })
         })
+        .flatten()
         .or_else(|| {
             distance_iterator(
                 &origin,

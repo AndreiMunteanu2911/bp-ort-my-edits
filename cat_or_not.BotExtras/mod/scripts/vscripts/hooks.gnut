@@ -1,10 +1,12 @@
-#if SQHOOK
 global function init_Hooks
+#if SQHOOK && CAT_OR_NOT_UTILS
 global function SimpleFunc
 global function SimpleFunc_Hook
+#endif
 
 void function init_Hooks()
 {
+	#if SQHOOK && CAT_OR_NOT_UTILS
     InitKeyTracking()
 
 	HookOn( "EntityShouldStick", EntityShouldStick_Hook )
@@ -12,8 +14,10 @@ void function init_Hooks()
 	// HookOn( "PlayerHasBattery", PlayerHasBattery_Hook )
 	HookOn( "SimpleFunc", SimpleFunc_Hook )
 	HookOn( "SimpleFunc", SimpleFunc_Hook_2 )
+	#endif
 }
 
+#if SQHOOK && CAT_OR_NOT_UTILS
 void function SimpleFunc(int i) {
     printt( "SimpleFunc", i )
 }

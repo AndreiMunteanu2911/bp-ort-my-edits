@@ -1,4 +1,3 @@
-use chrono::Datelike;
 use mid::utils::from_char_ptr;
 use once_cell::sync::Lazy;
 use parking_lot::Mutex;
@@ -7,7 +6,7 @@ use rrplug::{
     bindings::{
         class_types::{
             cbaseentity::CBaseEntity,
-            client::{CClient, SignonState},
+            client::{CClient, PersistenceReady, SignonState},
             cplayer::CPlayer,
         },
         cvar::convar::FCVAR_GAMEDLL,
@@ -24,22 +23,22 @@ use shared::{
 use simple_bot_manager::ManagerData;
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     ops::Not,
-    sync::atomic::{AtomicI32, AtomicU32, Ordering},
+    sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering},
+    time::{Duration, Instant},
 };
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
 
 use crate::{
     PLUGIN,
-    bindings::{ENGINE_FUNCTIONS, EngineFunctions, SERVER_FUNCTIONS, ServerFunctions},
+    bindings::{ENGINE_FUNCTIONS, EngineFunctions, SERVER_FUNCTIONS, ServerFunctions, server_state_t},
     bots::{
         convars::register_required_convars,
         debug_commands::register_debug_concommands,
         detour::{hook_engine, hook_server},
     },
     interfaces::ENGINE_INTERFACES,
-    navmesh::{Hull, navigation::Navigation},
+    navmesh::navigation::Navigation,
     utils::{get_c_char_array, iterate_c_array_sized},
 };
 
@@ -61,6 +60,7 @@ pub const OCTBOTS_SIMULATE_TYPE: i32 = 100;
 
 static BASE_AIM_PENALTY: OnceCell<ConVarStruct> = OnceCell::new();
 static CLAN_TAG_CONVAR: OnceCell<ConVarStruct> = OnceCell::new();
+static BOT_NAMES_CONVAR: OnceCell<ConVarStruct> = OnceCell::new();
 pub static SIMULATE_TYPE_CONVAR: OnceCell<ConVarStruct> = OnceCell::new();
 pub static UWUFY_CONVAR: OnceCell<ConVarStruct> = OnceCell::new();
 
@@ -77,6 +77,9 @@ pub(super) static SHARED_BOT_DATA: EngineGlobal<Lazy<RefCell<BotShared>>> =
 pub(super) struct BotData {
     sim_type: Option<i32>,
     edict: u16,
+    command_number: u32,
+    next_repath: f32,
+    carrying_battery: bool,
     titan: TitanClass,
     counter: u32,
     nav_query: Option<Navigation>,
@@ -125,6 +128,77 @@ pub struct Bots {
     pub manager_data: Mutex<simple_bot_manager::ManagerData>,
     pub external_simulations: &'static cmds_interface::ExternalSimulations,
     pub bot_loadouts: persistence::BotLoadouts,
+    private_lobby_pending: AtomicBool,
+    pending_spawns: Mutex<VecDeque<SpawnRequest>>,
+    spawn_pacing: Mutex<SpawnPacing>,
+}
+
+#[derive(Debug)]
+struct SpawnPacing {
+    next_at: Instant,
+    retry_delay: Duration,
+}
+
+impl SpawnPacing {
+    const INTERVAL: Duration = Duration::from_millis(450);
+    const FIRST_RETRY: Duration = Duration::from_secs(5);
+    const MAX_RETRY: Duration = Duration::from_secs(30);
+
+    fn new(now: Instant) -> Self {
+        Self {
+            next_at: now,
+            retry_delay: Self::FIRST_RETRY,
+        }
+    }
+
+    fn record_failure(&mut self, now: Instant) -> Duration {
+        let delay = self.retry_delay;
+        self.next_at = now + delay;
+        self.retry_delay = (delay * 2).min(Self::MAX_RETRY);
+        delay
+    }
+
+    fn record_success(&mut self) {
+        self.retry_delay = Self::FIRST_RETRY;
+    }
+}
+
+#[test]
+fn failed_bot_spawns_get_a_bounded_retry_delay_until_a_success() {
+    let mut now = Instant::now();
+    let mut pacing = SpawnPacing::new(now);
+    for seconds in [5, 10, 20, 30, 30] {
+        let expected = Duration::from_secs(seconds);
+        assert_eq!(pacing.record_failure(now), expected);
+        assert_eq!(pacing.next_at, now + expected);
+        now = pacing.next_at;
+    }
+
+    pacing.record_success();
+    assert_eq!(pacing.record_failure(now), SpawnPacing::FIRST_RETRY);
+}
+
+#[derive(Debug)]
+struct SpawnRequest {
+    name: Option<String>,
+    team: Option<i32>,
+    sim_type: Option<i32>,
+}
+
+const CLIENT_SLOTS: u32 = 32;
+const DEFAULT_NAMES: &str = "mossbyte,kev_47,StaticMoth,Juniper,orbitkid,LowBattery,PatchCable,vesper9,ana_works,softreset,NorthBirch,hexlark,sam_afterdark,BlueKite,sloworbit,cloudtape,Reed77,glitchmint,RiverTape,SableFox,milo_6,NightBus,echo_Park,lantern32,VioletRelay,danaq,SnowSignal,ren_codes,CinderLake,Rookline,olive_io,HushCircuit";
+
+impl Bots {
+    fn spawn_capacity(&self) -> u32 {
+        let playlist_limit = self.max_players.load(Ordering::Acquire).min(CLIENT_SLOTS);
+        let engine_limit = unsafe { ENGINE_INTERFACES.wait().engine_server.GetServerClientCapacity() }
+            .clamp(0, CLIENT_SLOTS as i32) as u32;
+        let limit = playlist_limit.min(engine_limit);
+        self.manager_data
+            .lock()
+            .private_capacity()
+            .map_or(limit, |private_limit| private_limit.min(limit))
+    }
 }
 
 impl Plugin for Bots {
@@ -136,6 +210,10 @@ impl Plugin for Bots {
         register_sq_functions(bot_set_target_pos);
         register_sq_functions(bot_set_sim_type);
         register_sq_functions(bot_spawn);
+        register_sq_functions(bot_queue_spawn);
+        register_sq_functions(bot_record_private_lobby);
+        register_sq_functions(bot_take_private_lobby);
+        register_sq_functions(bot_set_battery_state);
         register_sq_functions(remember_name_override);
         register_sq_functions(remember_name_override_uid);
         simple_bot_manager::register_manager_sq_functions();
@@ -146,69 +224,10 @@ impl Plugin for Bots {
             )
         };
 
-        let mut bot_names = [
-            "FiveBots",
-            "bot",
-            "botornot",
-            "perhaps_bot",
-            "synbotli",
-            "thx_bob",
-            "Botar",
-            "hOlOB0t",
-            "ctalover",
-            "Bot3000",
-            "okhuh",
-            "BOT-7274",
-            "Standby_For_BotFall",
-            "rust<3",
-            "FiftyBots",
-            "yesbot",
-            "bobthebot",
-            "Ihatewarnings",
-            "Triboty",
-            "bornet",
-            "4b",
-            "BlueBot",
-            "Bobby_McBotFace",
-            "JustANormalBot",
-            "Bot0358",
-            "Bot9182",
-            "ABotPlaysGames",
-            "GeckoBot",
-            "FrontierBotter",
-            "UniBot",
-            "Bolf109909",
-            "ASillyBot",
-            "peaceofthebots",
-        ]
-        .into_iter()
-        .map(str::to_string)
-        .collect();
-
-        let time = chrono::Utc::now();
-
-        if time.month() == 12 && time.day() > 15 {
-            bot_names = [
-                "santa",
-                "5minutes",
-                "christmas_in_a_week",
-                "overworked_elf",
-                "santa_missile",
-                "sled",
-                "skates",
-                "christmas_tree",
-            ]
-            .into_iter()
-            .map(str::to_string)
-            .collect::<Vec<String>>();
-
-            bot_names.push(format!("waiting_for_{}", time.year() + 1));
-        } else if time.month() == 1 && time.day() < 5 {
-            bot_names.push(format!("it_s_{}_my_dudes", time.year()));
-        }
+        let bot_names = DEFAULT_NAMES.split(',').map(str::to_owned).collect::<Vec<_>>();
 
         Self {
-            clang_tag: Mutex::new("BOT".into()),
+            clang_tag: Mutex::new(String::new()),
             next_bot_names: Mutex::new(bot_names.clone()),
             generic_bot_names: Mutex::new(bot_names),
             max_players: AtomicU32::new(32),
@@ -217,10 +236,13 @@ impl Plugin for Bots {
             manager_data: Mutex::new(ManagerData::default()),
             external_simulations,
             bot_loadouts: persistence::BotLoadouts::new(),
+            private_lobby_pending: AtomicBool::new(false),
+            pending_spawns: Mutex::new(VecDeque::new()),
+            spawn_pacing: Mutex::new(SpawnPacing::new(Instant::now())),
         }
     }
 
-    fn on_sqvm_created(&self, handle: &CSquirrelVMHandle, token: EngineToken) {
+    fn on_sqvm_created(&self, handle: &CSquirrelVMHandle, _token: EngineToken) {
         match handle.get_context() {
             ScriptContext::SERVER => {}
             _ => return,
@@ -228,9 +250,10 @@ impl Plugin for Bots {
 
         cmds::reset_on_new_game();
 
-        SHARED_BOT_DATA.get(token).replace(BotShared::default());
-
         self.next_bot_names.lock().clear();
+        self.pending_spawns.lock().clear();
+        *self.spawn_pacing.lock() = SpawnPacing::new(Instant::now());
+        self.manager_data.lock().reset_match();
 
         let max_players: u32 = unsafe {
             from_char_ptr((ENGINE_FUNCTIONS.wait().get_current_playlist_var)(
@@ -267,7 +290,7 @@ impl Plugin for Bots {
         log::info!("MAX_PLAYERS is set to {max_players}");
         log::info!("MAX_TEAMS is set to {max_teams}");
 
-        self.max_players.store(max_players, Ordering::Release);
+        self.max_players.store(max_players.min(CLIENT_SLOTS), Ordering::Release);
         self.max_teams.store(max_teams, Ordering::Release);
     }
 
@@ -304,7 +327,7 @@ impl Plugin for Bots {
                 callback: Some(clang_tag_changed),
                 ..ConVarRegister::mandatory(
                     "bot_clang_tag",
-                    "BOT",
+                    "",
                     FCVAR_GAMEDLL as i32,
                     "the clan tag for the bot",
                 )
@@ -313,6 +336,14 @@ impl Plugin for Bots {
         )
         .expect("failed to register the convar");
         _ = CLAN_TAG_CONVAR.set(convar);
+        _ = BOT_NAMES_CONVAR.set(ConVarStruct::try_new(
+            &ConVarRegister {
+                callback: Some(bot_names_changed),
+                ..ConVarRegister::mandatory("bot_names", DEFAULT_NAMES, FCVAR_GAMEDLL as i32,
+                    "comma-separated pool of bot usernames")
+            },
+            token,
+        ).expect("failed to register bot_names"));
 
         let convar = ConVarStruct::try_new(
             &ConVarRegister {
@@ -331,7 +362,7 @@ impl Plugin for Bots {
 
         let simulate_convar = ConVarStruct::try_new(&ConVarRegister::new(
                 "bot_cmds_type",
-                if unsafe { GetModuleHandleA(c"octbots.dll".as_ptr().cast()) } == 0 {  DEFAULT_SIMULATE_TYPE.to_string()} else { OCTBOTS_SIMULATE_TYPE.to_string()  },
+                DEFAULT_SIMULATE_TYPE.to_string(),
                 FCVAR_GAMEDLL as i32,
                 "the type of cmds running for bots; 0 = null, 1 = frog, 2 = following player 0, 3 = firing, 5 = firing and moving to a player, 5 = going forward",
             ), token
@@ -360,6 +391,13 @@ impl Plugin for Bots {
             spawn_fake_player_completion,
             token,
         );
+        _ = engine.register_concommand(
+            "bot_spawn_many",
+            spawn_many_command,
+            "queues a number of bots, up to 32",
+            FCVAR_GAMEDLL as i32,
+            token,
+        );
 
         register_required_convars(engine, token);
         register_debug_concommands(engine, token);
@@ -367,8 +405,11 @@ impl Plugin for Bots {
     }
 
     fn runframe(&self, engine_token: EngineToken) {
-        if self.manager_data.lock().is_enabled()
-            && SQVM_SERVER
+        let manager_enabled = self.manager_data.lock().is_enabled();
+        if self.pending_spawns.lock().is_empty() && !manager_enabled {
+            return;
+        }
+        if SQVM_SERVER
                 .get(engine_token)
                 .try_borrow()
                 .ok()
@@ -382,11 +423,95 @@ impl Plugin for Bots {
                     .map(|state| state.current_state == HostState::Run)
                     .unwrap_or_default()
             }
-            && let Err(err) = simple_bot_manager::check_player_amount(self, engine_token)
         {
-            log::error!("bot manager: {err}");
+            let engine = ENGINE_FUNCTIONS.wait();
+            if !can_spawn_on_map(engine) || Instant::now() < self.spawn_pacing.lock().next_at {
+                return;
+            }
+            if !clients_ready(engine) {
+                return;
+            }
+            let request = self.pending_spawns.lock().pop_front();
+            if let Some(request) = request {
+                spawn_fake_player(
+                    request.name.unwrap_or_else(get_bot_name),
+                    request.team.unwrap_or_else(choose_team),
+                    request.sim_type,
+                    SERVER_FUNCTIONS.wait(),
+                    engine,
+                    engine_token,
+                );
+            } else if manager_enabled
+                && let Err(err) = simple_bot_manager::check_player_amount(self, engine_token)
+            {
+                log::error!("bot manager: {err}");
+            }
         }
     }
+}
+
+fn can_spawn_on_map(engine: &EngineFunctions) -> bool {
+    unsafe { engine.server.as_ref() }
+        .filter(|server| matches!(server.m_State, server_state_t::ss_active))
+        .and_then(|server| get_c_char_array(&server.m_szMapName))
+        .is_some_and(|map| !map.is_empty() && map != "mp_lobby")
+}
+
+fn clients_ready(engine: &EngineFunctions) -> bool {
+    unsafe { iterate_c_array_sized::<_, 32>(engine.client_array.into()) }
+        .all(|client| matches!(client.m_nSignonState, SignonState::FULL | SignonState::NONE))
+}
+
+fn with_locked_string_tables<T>(operation: impl FnOnce() -> T) -> T {
+    struct Unlock;
+    impl Drop for Unlock {
+        fn drop(&mut self) {
+            unsafe { ENGINE_INTERFACES.wait().engine_server.LockNetworkStringTables(false) };
+        }
+    }
+
+    unsafe { ENGINE_INTERFACES.wait().engine_server.LockNetworkStringTables(true) };
+    let _unlock = Unlock;
+    operation()
+}
+
+fn prepare_fake_client_persistence(client: &mut CClient) {
+    if !client.m_bFakePlayer {
+        return;
+    }
+
+    // The engine compares all four bytes, even though Northstar exposes the first as an enum.
+    let state = std::ptr::from_mut(&mut *client)
+        .cast::<u8>()
+        .wrapping_add(std::mem::offset_of!(CClient, m_nPersistenceState))
+        .cast::<i32>();
+    let raw = unsafe { state.read() };
+    let ready = PersistenceReady::Ready as i32;
+    let remote_ready = PersistenceReady::ReadyRemote as i32;
+    let local_state = raw & 0xff;
+    if local_state != ready && local_state != remote_ready {
+        client.m_PersistenceBuffer.fill(0);
+    }
+    if raw != ready && raw != remote_ready {
+        unsafe { state.write(if local_state == remote_ready { remote_ready } else { ready }) };
+    }
+}
+
+#[test]
+fn fake_client_persistence_normalizes_the_native_word() {
+    // CClient contains only raw pointers, scalars and arrays. Zero is valid for both enums.
+    let mut client: CClient = unsafe { std::mem::zeroed() };
+    client.m_nPersistenceState = PersistenceReady::Ready;
+    client.pad_05C0[2] = i8::MIN;
+    client.m_PersistenceBuffer[0] = 17;
+
+    prepare_fake_client_persistence(&mut client);
+    assert_eq!(client.pad_05C0[2], i8::MIN);
+
+    client.m_bFakePlayer = true;
+    prepare_fake_client_persistence(&mut client);
+    assert_eq!(client.pad_05C0[..3], [0, 0, 0]);
+    assert_eq!(client.m_PersistenceBuffer[0], 17);
 }
 
 fn spawn_fake_player(
@@ -398,77 +523,90 @@ fn spawn_fake_player(
     token: EngineToken,
 ) -> Option<i32> {
     let plugin = PLUGIN.wait();
-    let engine_server = ENGINE_INTERFACES.wait().engine_server;
+    if !can_spawn_on_map(engine_funcs) || !clients_ready(engine_funcs) {
+        return None;
+    }
+    let now = Instant::now();
+    {
+        let mut pacing = plugin.bots.spawn_pacing.lock();
+        if now < pacing.next_at {
+            return None;
+        }
+        pacing.next_at = now + SpawnPacing::INTERVAL;
+    }
     let players = unsafe { iterate_c_array_sized::<_, 32>(engine_funcs.client_array.into()) }
         .filter(|c| c.m_nSignonState >= SignonState::CONNECTED)
         .count() as u32;
-    let max_players = plugin.bots.max_players.load(Ordering::Acquire);
+    let max_players = plugin.bots.spawn_capacity();
     if players >= max_players {
         log::warn!("max players({max_players}) reached({players}) can't add more");
         return None;
     }
 
-    unsafe { engine_server.LockNetworkStringTables(true) };
-
-    let c_name = try_cstring(&name).unwrap_or_default();
-    let bot = unsafe {
-        (engine_funcs.create_fake_client)(
-            engine_funcs.server.cast_const(),
-            c_name.as_ptr(),
-            &'\0' as *const char as *const i8,
-            &'\0' as *const char as *const i8,
-            team,
-            0,
-        )
-    };
-
-    let client = match unsafe { bot.cast_mut().as_mut() } {
-        Some(c) => c,
-        None => {
-            log::warn!("spawned a invalid bot");
+    let c_name = try_cstring(&name).ok()?;
+    drop(BOT_DATA_MAP.get(token).try_borrow_mut().ok()?);
+    let created = with_locked_string_tables(|| {
+        let bot = unsafe {
+            (engine_funcs.create_fake_client)(
+                engine_funcs.server.cast_const(),
+                c_name.as_ptr(),
+                c"".as_ptr(),
+                c"".as_ptr(),
+                team,
+                0,
+            )
+        };
+        let client = unsafe { bot.cast_mut().as_mut()? };
+        if !client.m_bFakePlayer {
             return None;
         }
-    };
-
-    let handle = client.m_nHandle;
-    unsafe { (server_funcs.client_fully_connected)(std::ptr::null(), handle, true) };
-
-    unsafe { engine_server.LockNetworkStringTables(false) };
-
-    log::info!(
-        "spawned a bot : {} with handle {handle} and {} : {}",
-        get_c_char_array(&client.m_szServerName).unwrap_or("UNK"),
-        handle - 1,
-        unsafe {
-            from_char_ptr((server_funcs.get_entity_name)((server_funcs
-                .get_player_by_index)(
-                handle as i32
-            )))
+        prepare_fake_client_persistence(client);
+        let handle = client.m_nHandle;
+        let slot = (handle as usize)
+            .checked_sub(1)
+            .filter(|slot| *slot < CLIENT_SLOTS as usize)?;
+        let engine_server = ENGINE_INTERFACES.wait().engine_server;
+        if !unsafe { engine_server.IsPersitentDataAvailable(slot as u32) } {
+            log::warn!(
+                "fake client {name} has no persistence in slot {slot} (engine limit {}, signon {:?})",
+                unsafe { engine_server.GetServerClientCapacity() },
+                client.m_nSignonState,
+            );
+            unsafe {
+                (engine_funcs.cclient_disconnect)(
+                    bot.cast_mut(), 1, c"fake client persistence unavailable".as_ptr(),
+                )
+            };
+            return None;
         }
-    );
-
-    if let Ok(mut shared_data) = SHARED_BOT_DATA.get(token).try_borrow_mut()
-        && let Some(hardpoint) = shared_data
-            .claimed_hardpoints
-            .iter()
-            .find(|(_, index)| **index == handle as usize - 1)
-            .map(|(v, _)| v)
-            .cloned()
-    {
-        _ = shared_data
-            .claimed_hardpoints
-            .extract_if(|v, _| *v == hardpoint);
-    }
-
-    *BOT_DATA_MAP
-        .get(token)
-        .borrow_mut()
-        .get_mut(handle as usize - 1)
-        .expect("tried to get an invalid edict") = BotData {
-        sim_type,
-        nav_query: Navigation::new(Hull::Human),
-        ..Default::default()
+        *BOT_DATA_MAP.get(token).try_borrow_mut().ok()?.get_mut(slot)? = BotData {
+            sim_type,
+            ..Default::default()
+        };
+        unsafe { (server_funcs.client_fully_connected)(std::ptr::null(), handle, true) };
+        if unsafe { (server_funcs.get_player_by_index)(handle as i32) }.is_null() {
+            unsafe {
+                (engine_funcs.cclient_disconnect)(
+                    bot.cast_mut(),
+                    1,
+                    c"fake client initialization failed".as_ptr(),
+                )
+            };
+            return None;
+        }
+        Some((bot, handle, slot))
+    });
+    let Some((bot, handle, slot)) = created else {
+        let delay = plugin.bots.spawn_pacing.lock().record_failure(Instant::now());
+        log::warn!(
+            "could not initialize fake client {name}; waiting at least {} seconds before another attempt",
+            delay.as_secs()
+        );
+        return None;
     };
+    plugin.bots.spawn_pacing.lock().record_success();
+    let client = unsafe { bot.as_ref()? };
+    log::info!("spawned bot {name} in slot {slot}");
 
     plugin
         .bots
@@ -487,8 +625,18 @@ fn get_bot_name() -> String {
     let bot_names = PLUGIN.wait().bots.generic_bot_names.lock();
     let mut rng = rand::thread_rng();
 
+    let engine = ENGINE_FUNCTIONS.wait();
+    let in_use = |name: &str| unsafe {
+        iterate_c_array_sized::<_, 32>(engine.client_array.into()).any(|client| {
+            client.m_nSignonState != SignonState::NONE
+                && get_c_char_array(&client.m_szServerName)
+                    .is_some_and(|existing| existing.eq_ignore_ascii_case(name))
+        })
+    };
+    next_names.retain(|name| !in_use(name));
     if next_names.is_empty() {
         next_names.extend_from_slice(bot_names.as_slice());
+        next_names.retain(|name| !in_use(name));
     };
 
     match next_names
@@ -498,43 +646,52 @@ fn get_bot_name() -> String {
         .map(|i| next_names.swap_remove(i))
     {
         Some(name) => name,
-        None => {
-            next_names.extend_from_slice(bot_names.as_slice());
-            next_names.pop().unwrap_or_else(|| "error".to_lowercase())
-        }
+        None => (1..).map(|id| format!("rover_{id}"))
+            .find(|name| !in_use(name)).unwrap_or_default(),
     }
 }
 
 #[rrplug::concommand]
 fn spawn_fake_player_command(command: CCommandResult) {
-    let engine_funcs = ENGINE_FUNCTIONS.wait();
+    let args = command.get_args();
+    queue_spawn(SpawnRequest {
+        name: args.first().filter(|name| !name.is_empty()).cloned(),
+        team: args.get(1).and_then(|team| team.parse().ok()),
+        sim_type: args.get(2).and_then(|ai| ai.parse().ok()),
+    });
+}
 
-    let name = command
-        .get_args()
-        .first()
-        .cloned()
-        .unwrap_or_else(get_bot_name)
-        .to_owned();
-    let team = command
-        .get_args()
-        .get(1)
-        .map(|t| t.parse::<i32>().ok())
-        .unwrap_or_else(|| Some(choose_team()))
-        .unwrap_or_else(choose_team);
+fn queue_spawn(request: SpawnRequest) {
+    let mut pending = PLUGIN.wait().bots.pending_spawns.lock();
+    if pending.len() < CLIENT_SLOTS as usize {
+        pending.push_back(request);
+    }
+}
 
-    let sim_type = command
-        .get_args()
-        .get(2)
-        .and_then(|t| t.parse::<i32>().ok());
+#[rrplug::concommand]
+fn spawn_many_command(command: CCommandResult) {
+    let Some(count) = command.get_args().first().and_then(|count| count.parse::<u32>().ok()) else {
+        log::warn!("usage: bot_spawn_many <count>");
+        return;
+    };
+    for _ in 0..count.min(CLIENT_SLOTS) {
+        queue_spawn(SpawnRequest { name: None, team: None, sim_type: None });
+    }
+}
 
-    _ = spawn_fake_player(
-        name,
-        team,
-        sim_type,
-        SERVER_FUNCTIONS.wait(),
-        engine_funcs,
-        engine_token,
-    );
+#[rrplug::sqfunction(VM = "Server", ExportName = "BotQueueSpawn")]
+fn bot_queue_spawn(name: String) {
+    queue_spawn(SpawnRequest { name: (!name.is_empty()).then_some(name), team: None, sim_type: None });
+}
+
+#[rrplug::sqfunction(VM = "Server", ExportName = "BotRecordPrivateLobby")]
+fn bot_record_private_lobby(private: bool) {
+    PLUGIN.wait().bots.private_lobby_pending.store(private, Ordering::Relaxed);
+}
+
+#[rrplug::sqfunction(VM = "Server", ExportName = "BotTakePrivateLobby")]
+fn bot_take_private_lobby() -> bool {
+    PLUGIN.wait().bots.private_lobby_pending.swap(false, Ordering::Relaxed)
 }
 
 #[rrplug::completion]
@@ -566,65 +723,64 @@ fn spawn_fake_player_completion(current: CurrentCommand, suggestions: CommandCom
 }
 
 fn choose_team_normal() -> i32 {
-    let server_functions = SERVER_FUNCTIONS.wait();
-
-    let mut total_players = 0;
-
-    let team_2_count =
-        unsafe { iterate_c_array_sized::<_, 32>(ENGINE_FUNCTIONS.wait().client_array.into()) }
-            .enumerate()
-            .filter(|(_, c)| c.m_nSignonState >= SignonState::CONNECTED)
-            .inspect(|_| total_players += 1)
-            .filter_map::<i32, _>(|(index, _)| {
-                Some(unsafe {
-                    (server_functions.get_player_by_index)(index as i32 + 1)
-                        .as_ref()?
-                        .m_iTeamNum
-                })
-            })
-            .filter(|team| *team == 2)
-            .count();
-    let team_3_count = total_players - team_2_count;
-
-    if team_3_count < team_2_count { 3 } else { 2 }
+    let server = SERVER_FUNCTIONS.wait();
+    let mut population = [0; 2];
+    for index in 1..=CLIENT_SLOTS as i32 {
+        if let Some(player) = unsafe { (server.get_player_by_index)(index).as_ref() }
+            && matches!(player.m_iTeamNum, 2 | 3)
+        {
+            population[(player.m_iTeamNum - 2) as usize] += 1;
+        }
+    }
+    if population[0] <= population[1] { 2 } else { 3 }
 }
 
 fn choose_team_ffa(max_teams: u32) -> i32 {
-    const TEAM_OFFSET: u32 = 2;
-    let server_functions = SERVER_FUNCTIONS.wait();
-    let teams = Vec::from_iter((TEAM_OFFSET..=max_teams + TEAM_OFFSET).map(|_| 0));
-
-    (1..=PLUGIN.wait().bots.max_players.load(Ordering::Acquire) as i32)
-        .filter_map(|i| unsafe { (server_functions.get_player_by_index)(i).as_ref() })
-        .filter_map(|player| (player.m_iTeamNum as u32).checked_sub(TEAM_OFFSET + 1)) // remove any bad teams
-        .fold(teams, |mut map, team| {
-            if let Some(team_slot) = map.get_mut(team as usize) {
-                *team_slot += 1;
-            } else {
-                map[0] += 1
-            }
-
-            map
-        })
-        .into_iter()
-        .enumerate()
-        .map(|(team, amount)| (team as u32 + TEAM_OFFSET + 1, amount))
-        .filter(|(team, _)| *team >= 2)
-        .reduce(|left, right| if left.1 < right.1 { left } else { right })
-        .map(|(team, _)| team as i32)
-        .unwrap_or(2)
+    const FIRST_FFA_TEAM: i32 = 4;
+    let server = SERVER_FUNCTIONS.wait();
+    let mut population = [0; CLIENT_SLOTS as usize];
+    let teams = max_teams.min(CLIENT_SLOTS) as usize;
+    for index in 1..=CLIENT_SLOTS as i32 {
+        if let Some(player) = unsafe { (server.get_player_by_index)(index).as_ref() }
+            && let Ok(team) = usize::try_from(player.m_iTeamNum - FIRST_FFA_TEAM)
+            && team < teams
+        {
+            population[team] += 1;
+        }
+    }
+    population[..teams].iter().enumerate().min_by_key(|(_, count)| **count)
+        .map_or(FIRST_FFA_TEAM, |(team, _)| FIRST_FFA_TEAM + team as i32)
 }
 
 fn choose_team() -> i32 {
     let max_teams = PLUGIN.wait().bots.max_teams.load(Ordering::Acquire);
 
     if max_teams > 2 {
-        let team = choose_team_ffa(max_teams);
-        log::info!("chosen {team}");
-        team
+        choose_team_ffa(max_teams)
     } else {
         choose_team_normal()
     }
+}
+
+#[rrplug::convar]
+fn bot_names_changed() {
+    let Some(value) = BOT_NAMES_CONVAR.get().and_then(|convar| convar.get_value_str().ok()) else {
+        return;
+    };
+    let mut names = Vec::<String>::new();
+    for name in value.split(',').map(str::trim).filter(|name| valid_bot_name(name)) {
+        if !names.iter().any(|existing| existing.eq_ignore_ascii_case(name)) {
+            names.push(name.to_owned());
+        }
+    }
+    let bots = &PLUGIN.wait().bots;
+    bots.next_bot_names.lock().clear();
+    *bots.generic_bot_names.lock() = names;
+}
+
+fn valid_bot_name(name: &str) -> bool {
+    !name.trim().is_empty() && name.len() < 256
+        && name.bytes().all(|byte| byte.is_ascii_graphic() || byte == b' ')
 }
 
 #[rrplug::convar]
@@ -655,20 +811,42 @@ fn bot_set_titan(_bot: Option<&mut CPlayer>, _titan: String) -> Option<()> {
     None
 }
 
+fn bot_slot(player: &CPlayer) -> Option<usize> {
+    let engine = ENGINE_FUNCTIONS.get()?;
+    let server = SERVER_FUNCTIONS.get()?;
+    unsafe { iterate_c_array_sized::<_, 32>(engine.client_array.into()) }
+        .enumerate()
+        .find(|(index, client)| {
+            client.m_bFakePlayer && client.m_nSignonState >= SignonState::CONNECTED
+                && std::ptr::eq((unsafe { (server.get_player_by_index)(*index as i32 + 1) }).cast_const(), player)
+        })
+        .and_then(|(_, client)| (client.m_nHandle as usize).checked_sub(1))
+}
+
 #[rrplug::sqfunction(VM = "Server", ExportName = "BotSetTargetPos")]
 fn bot_set_target_pos(bot: Option<&mut CPlayer>, target: Vector3) -> Option<()> {
+    let slot = bot_slot(bot?)?;
     let mut data_maps = BOT_DATA_MAP.get(engine_token).try_borrow_mut().ok()?;
-    let bot_data = data_maps.as_mut().get_mut(get_player_index(bot?))?; // index and edict should be the same; nope it isn't
+    let bot_data = data_maps.get_mut(slot)?;
 
     bot_data.target_pos = target;
 
     None
 }
 
+#[rrplug::sqfunction(VM = "Server", ExportName = "BotSetBatteryState")]
+fn bot_set_battery_state(bot: Option<&mut CPlayer>, carrying: bool) -> Option<()> {
+    let slot = bot_slot(bot?)?;
+    let mut data = BOT_DATA_MAP.get(engine_token).try_borrow_mut().ok()?;
+    data.get_mut(slot)?.carrying_battery = carrying;
+    None
+}
+
 #[rrplug::sqfunction(VM = "Server", ExportName = "BotSetSimulationType")]
 fn bot_set_sim_type(bot: Option<&mut CPlayer>, sim_type: i32) -> Option<()> {
+    let slot = bot_slot(bot?)?;
     let mut data_maps = BOT_DATA_MAP.get(engine_token).try_borrow_mut().ok()?;
-    let bot_data = data_maps.as_mut().get_mut(get_player_index(bot?))?; // index and edict should be the same; nope it isn't
+    let bot_data = data_maps.get_mut(slot)?;
 
     if sim_type >= 0 {
         bot_data.sim_type = Some(sim_type);
@@ -699,13 +877,14 @@ fn bot_spawn(bot_name: String) -> Option<&'static CBaseEntity> {
 #[rrplug::sqfunction(VM = "Server", ExportName = "AddBotName")]
 fn add_bot_name(name: String) {
     let mut names = PLUGIN.wait().bots.generic_bot_names.lock();
-    if !name.is_empty() {
+    if valid_bot_name(&name) && !names.iter().any(|existing| existing.eq_ignore_ascii_case(&name)) {
         names.push(name);
     }
 }
 
 #[rrplug::sqfunction(VM = "Server", ExportName = "ClearBotNames")]
 fn clear_bot_names() {
+    PLUGIN.wait().bots.next_bot_names.lock().clear();
     let mut names = PLUGIN.wait().bots.generic_bot_names.lock();
     names.clear();
 }

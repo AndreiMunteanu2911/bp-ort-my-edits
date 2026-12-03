@@ -14,7 +14,7 @@ use shared::{
 use std::{cell::UnsafeCell, sync::atomic::Ordering};
 
 use crate::{
-    bindings::{Action, CUserCmd},
+    bindings::{Action, Contents, CUserCmd, TraceCollisionGroup},
     bots::{AIM_PENALTY_VALUE, BotData, cmds_helper::CUserCmdHelper, cmds_utils::*},
     utils::{get_ents_by_class_name, get_net_var, get_weaponx_name, lookup_ent},
 };
@@ -47,6 +47,48 @@ struct CtfData {
 }
 
 // TODO INFO bots may be crashing "in titans" when in fact they crash when checking a player when they are embarking
+pub(super) fn board_titan(
+    player: &CPlayer,
+    titan: &CBaseEntity,
+    helper: &CUserCmdHelper,
+    data: &mut BotData,
+) -> CUserCmd {
+    let mut out = Vector3::ZERO;
+    let origin = unsafe { *player.get_origin(&mut out) };
+    let goal = unsafe { *titan.get_origin(&mut out) };
+    let range = distance3(origin, goal);
+    let mut cmd = CUserCmd::new_empty(helper);
+    let can_board = range < 225. && {
+        let trace = shared::utils::trace_ray(
+            origin + GROUND_OFFSET,
+            goal + GROUND_OFFSET,
+            Some(nudge_type::<&CBaseEntity>(player)),
+            TraceCollisionGroup::BlockWeapons,
+            Contents::from_bits_retain(1178615859),
+            helper.sv_funcs,
+            helper.engine_funcs,
+        );
+        !trace.start_solid && (trace.fraction >= 1. || std::ptr::eq(trace.hit_ent, titan))
+    };
+    if can_board {
+        cmd.world_view_angles = look_at(origin, goal + GROUND_OFFSET);
+        if range > 110. {
+            cmd.move_.x = 0.6;
+            cmd.buttons |= Action::Forward as u32;
+        }
+        if (helper.cmd_num / 6).is_multiple_of(2) {
+            cmd.buttons |= Action::Use as u32;
+        }
+    } else {
+        data.approach_range = Some(-20.);
+        path_to_target(&mut cmd, data, origin, goal, data.target_pos != goal, helper);
+        data.target_pos = goal;
+        data.approach_range = None;
+    }
+    cmd.camera_angles = cmd.world_view_angles;
+    cmd
+}
+
 pub(crate) fn basic_combat(
     player: &mut CPlayer,
     helper: &CUserCmdHelper,

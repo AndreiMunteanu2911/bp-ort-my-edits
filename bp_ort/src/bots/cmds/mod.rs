@@ -6,10 +6,10 @@ use shared::utils::{get_player_index, nudge_type};
 
 use crate::{
     bindings::{Action, CUserCmd},
-    navmesh::Hull,
+    navmesh::{Hull, navigation::Navigation},
 };
 
-use super::{BotData, BotShared, cmds_helper::CUserCmdHelper, cmds_utils::*};
+use super::{BotData, BotShared, OCTBOTS_SIMULATE_TYPE, cmds_helper::CUserCmdHelper, cmds_utils::*};
 
 mod basic_combat;
 mod battery_yoinker;
@@ -32,29 +32,44 @@ pub(super) fn get_cmd(
     let helper = unsafe {
         CUserCmdHelper {
             angles: *(helper.sv_funcs.eye_angles)(player, &mut v),
-            cmd_num: player.m_rank as u32,
+            cmd_num: local_data.command_number,
             ..CUserCmdHelper::construct_from_global(helper)
         }
     };
 
+    let entity = nudge_type::<&CBaseEntity>(player);
+    let in_titan = unsafe { (helper.sv_funcs.is_titan)(entity) };
+    let boarding = if sim_type == OCTBOTS_SIMULATE_TYPE
+        && !in_titan
+        && unsafe { (helper.sv_funcs.is_alive)(entity) != 0 }
     {
-        let desired_hull =
-            if unsafe { (helper.sv_funcs.is_titan)(nudge_type::<&CBaseEntity>(player)) } {
-                Hull::Titan
-            } else {
-                Hull::Human
-            };
+        unsafe { (helper.sv_funcs.get_pet_titan)(player).as_ref() }
+            .filter(|titan| unsafe { (helper.sv_funcs.is_alive)(*titan) != 0 })
+    } else {
+        None
+    };
+    let sim_type = if sim_type == OCTBOTS_SIMULATE_TYPE && (in_titan || boarding.is_some()) { 6 } else { sim_type };
+
+    {
+        let desired_hull = if in_titan { Hull::Titan } else { Hull::Human };
         if Some(desired_hull) != local_data.nav_query.as_ref().map(|q| q.hull)
-            && let Some(ref mut query) = local_data.nav_query
+            && matches!(sim_type, 6..=11 | 13 | 14 | 18 | 19 | 21)
+            && time(&helper) >= local_data.next_repath
         {
-            _ = query.switch_query(desired_hull);
+            let ready = if let Some(query) = local_data.nav_query.as_mut() {
+                query.switch_query(desired_hull).is_some()
+            } else {
+                local_data.nav_query = Navigation::new(desired_hull);
+                local_data.nav_query.is_some()
+            };
+            if !ready {
+                local_data.next_repath = time(&helper) + 2.;
+            }
         }
     }
 
-    let command_number = {
-        player.m_rank += 1; // using this for command number
-        player.m_rank as u32
-    };
+    local_data.command_number = local_data.command_number.wrapping_add(1);
+    let command_number = local_data.command_number;
 
     let mut cmd = Some(match sim_type {
         sim_type
@@ -188,6 +203,7 @@ pub(super) fn get_cmd(
 
             cmd
         },
+        6 if let Some(titan) = boarding => basic_combat::board_titan(player, titan, &helper, local_data),
         4..=10 => basic_combat::basic_combat(player, &helper, sim_type, local_data, shared),
         13..=15 => 'end: {
             let mut cmd = CUserCmd::new_empty(&helper);

@@ -9,7 +9,6 @@ use bonsai_bt::{
 use itertools::Itertools;
 use oktree::prelude::*;
 use parking_lot::{Mutex, RwLock};
-use rayon::ThreadPool;
 use rrplug::{
     bindings::{
         class_types::{cbaseentity::CBaseEntity, client::CClient, cplayer::CPlayer},
@@ -49,14 +48,13 @@ static BEHAVIOR: LazyLock<RwLock<BehaviorType>> =
 static SHARED: LazyLock<Arc<Mutex<SharedBotBrain>>> =
     LazyLock::new(|| Arc::new(Mutex::new(SharedBotBrain::default())));
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct SharedBotBrain {
     pub cp: SharedGamemodeCP,
     pub ctf: SharedGamemodeCTF,
     pub cached_player_raycasts: HashMap<(EHandle, EHandle), targeting::CGameTraceSubSet>,
     pub config: Arc<DifficultyConfig>,
     did_load_config: bool,
-    pub threads: Option<ThreadPool>,
 }
 
 #[derive(Debug)]
@@ -274,7 +272,7 @@ pub extern "C" fn pre_simulate(_paused: bool) {
     shared.cached_player_raycasts.clear();
 
     targeting::classify_threats(
-        &mut shared,
+        &shared,
         behaviors.iter_mut().map(|(_, b)| b.blackboard_mut()),
     )
 }
@@ -519,6 +517,16 @@ pub extern "C" fn wallpathfining_bots(helper: &CUserCmdHelper, bot: &mut CPlayer
             // this a bit dangerous since if FindPath is running in parallel it can cause lot's of tasks to get pushed to the worker threads which will overwhelm them
             brain.path_receiver = None; // clear any paths under construction
             brain.path.clear();
+
+            // BotExtras selects the next spawn slots when it owns the bot's profile.
+            if ConVarStruct::find_convar_by_name(
+                "bot_random_profiles",
+                unsafe { EngineToken::new_unchecked() },
+            )
+            .is_ok_and(|setting| setting.get_value_bool())
+            {
+                return (Status::Success, 0.);
+            }
 
             let persistence = crate::PLUGIN.wait().persistence.wait();
             _ = persistence.set_persistent_int(

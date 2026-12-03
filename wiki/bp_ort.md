@@ -16,7 +16,8 @@ Other features that this plugin offers :
 - `void function BotSetTitan(entity bot, string titan)` sets the titan type for the bot
 - `void function BotSetTargetPos(entity bot, vector target)` sets a goal for goal follower ai to follow
 - `void function BotSetSimulationType(entity bot, int sim_type)` sets the bot index for a bot (doesn't work when called right after a bot is spawned)
-- `entity ornull function BotSpawn(string bot_name)` spawns a bot with a name or if it is passed with "" the name is chosen randomly
+- `entity ornull function BotSpawn(string bot_name)` tries to spawn one bot immediately and returns null if the server is busy, the spawn cooldown is active, or no slot is free. Pass an empty name to choose from the name pool.
+- `void function BotQueueSpawn(string bot_name)` queues one spawn using the same pacing as the console command.
 - `void function AddBotName(string bot_name)` adds a bot name to the random name list
 - `void function ClearBotNames()` removes all bot names from the random name list (scary!)
 
@@ -43,11 +44,7 @@ the plugin stores a name and clan tag for a player internally and will set them 
 ## bots 
 
 ### bot names
-so bots have "unique" names derived from contributors to northstar to make bot puns (some are just "legacy names")
-
-if you have a good name idea you can make a pull request or message me on discord about it
-
-bot names can also be provided to the command that spawns the bots
+Bots draw from a pool of fictional usernames and skip names already in use. Set `bot_names` to a comma-separated pool or supply a name to `bot_spawn`.
 
 ### bot ai
 
@@ -61,12 +58,12 @@ the combat ai is currently very not very smart since it just chases the closest 
 controls which behavior is the default for the bots
 
 - `bot_clang_tag <tag:string>`
-the clan tag the bots get on spawn (default is BOT) 
+  sets the clan tag for newly spawned bots. The default is blank.
 
 ### most important command
 
-- `bot_spawn <name:int> <team:int> <ai:int>`
-spawns a bot with a given name team or ai index
+- `bot_spawn [name] [team] [ai]` queues one bot.
+- `bot_spawn_many <count>` queues up to 32 bots. The server processes them individually as slots become available.
 
 other ones are found under `bot_` namespace (they are not so important)
 
@@ -100,25 +97,24 @@ other ones are found under `bot_` namespace (they are not so important)
 - 32 => use offhand ability 2
 - 33 => use offhand ability 3
 - 34 => use offhand ability 4
-- 100 => experimental wallrunning ai
+- 100 => OctBots pilots use 3D routes, wallruns, and vaults. Boarding and Titan combat use the legacy AI. Requires a matching `octbots.dll` next to `bp_ort.dll`.
 
-6, 7, 8, 9, 10, 11, 13, 14, 19, and 21 require navmesh to be present on the map otherwise the game will crash (all of the standard mp maps have navmeshes)
+Navigation in modes 6, 7, 8, 9, 10, 11, 13, 14, 18, 19, and 21 uses the map's navmesh. Bots skip pathing when the required navigation hull is unavailable.
 
 ### comments on "combat ai" and it's derivatives
-it's a general purpose routine for the bots to follow.
-it's just shoot anything or walk to the closest enemy.
-it does support all facets of titanfall 2 gameplay (titan calling, embarking titans, using titans, pilot combat, etc) but it's very basic.
-it also has a feature to actually make them a bit fair where they will get more aim spread the faster the target moves (only for pilots).
-the derivations like the headhunter ai try to play the objective of the gamemode ~~but they are not auto activated and have to be manually set via the `bot_cmds_type` cvar~~
-auto activation is controlled is controlled by `auto_select_gamemode` in the mod.
+Legacy combat supports Titan boarding and combat. With BotExtras, `auto_select_gamemode 1` selects an AI when a map loads. Set `bot_prefer_octbots 0` to select the legacy AI for the game mode even if OctBots is installed. Set `auto_select_gamemode 0` to keep a manually selected `bot_cmds_type` across map loads.
 
 like the one before it but it now accepts a uid so that it can be set before anyone joins
 
 btw the cvar `bot_uwufy` controls if connecting players will get their name uwufied (it's disabled by default now)
 
 # BotExtras
-this a optional but recommend to have script mod for this plugin. it adds extra features on top of the plugin that are simply easier to implement in scripts.
 
-it's most critical feature is notifying the plugin of the current selected titan for the bot and swapping loadout for bots. it also adds mod settings integration for bp_ort.
+Install the `cat_or_not.BotExtras` directory alongside the DLL under `R2Northstar/mods` for private-match autofill and randomized profiles.
 
-# TODO move this into sub categories
+- `bot_private_autofill 1` fills free slots after the intro in private matches. It counts connected humans and existing bots and respects playlist and engine capacity. After a failed connection, it waits at least 5 seconds and tries again once clients are ready. Consecutive failures increase the delay up to 30 seconds.
+- `bot_random_profiles 1` assigns each bot a displayed level and generation, a banner, a callsign icon, two pilot loadouts, and a preferred Titan loadout from compatible game catalog entries. The primary loadout is used most often. If progression is enabled, the mod attempts to unlock selected items for that fake client through the game's ownership API.
+
+## Match rotation and OctBots navmeshes
+
+Northstar's `ns_should_return_to_lobby 0` uses the current playlist's built-in rotation. It follows playlist order and can fall back to the playlist's first mode and map when the current mode's list ends. The default `1` returns to the private lobby.

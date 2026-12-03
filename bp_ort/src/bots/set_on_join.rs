@@ -16,19 +16,23 @@ const FUNNY_CLAN_TAGS: &[&str] = &[
 use super::UWUFY_CONVAR;
 
 pub fn set_stuff_on_join(client: &mut CClient) {
+    let plugin = PLUGIN.wait();
+    if client.m_bFakePlayer {
+        set_c_char_array(&mut client.m_szClanTag, &plugin.bots.clang_tag.lock());
+        return;
+    }
+
     let name = get_c_char_array_lossy(&client.m_szServerName);
     let sqvm = SQVM_SERVER
         .get(unsafe { EngineToken::new_unchecked() })
         .borrow();
     let mut rng = rand::thread_rng();
-    let plugin = PLUGIN.wait();
 
     if let Some((name, tag)) = plugin
         .bots
         .player_names
         .lock()
         .get(&client.m_UID)
-        .filter(|_| !client.m_bFakePlayer) // do not allow fake players to use this sytem since they all have the the uid
         .filter(|(name, _)| name.is_ascii())
         .filter(|(_, tag)| tag.is_ascii())
     {
@@ -48,14 +52,7 @@ pub fn set_stuff_on_join(client: &mut CClient) {
         return;
     }
 
-    if client.m_bFakePlayer {
-        set_c_char_array(
-            &mut client.m_szClanTag,
-            &crate::PLUGIN.wait().bots.clang_tag.lock(),
-        );
-
-        log::info!("set the clan tag for {name} bot");
-    } else if name == "cat_or_not" {
+    if name == "cat_or_not" {
         set_c_char_array(&mut client.m_szClanTag, "cat");
         set_c_char_array(&mut client.m_szServerName, "cat_or_nya");
 

@@ -109,7 +109,7 @@ create_external_interface! {
         pub fn LockNetworkStringTables(bLock: bool) -> ();
 
         pub(self) fn sub_18011AD70() -> ();
-        pub(self) fn sub_18011AD30() -> ();
+        pub fn GetServerClientCapacity() -> i32;
         pub(self) fn sub_18011AD80() -> ();
 
         pub fn CreateFakeClient(szName: *const c_char, szUnk: *const c_char, szPlaylist: *const c_char, nTeam: i32) -> Edict;

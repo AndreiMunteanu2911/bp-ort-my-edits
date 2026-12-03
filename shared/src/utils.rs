@@ -334,6 +334,10 @@ pub fn get_player_index(player: &CPlayer) -> usize {
     (player.m_Network.m_edict - 1) as usize
 }
 
+// The engine uses aligned SIMD loads and stores for trace inputs and outputs.
+#[repr(C, align(16))]
+struct TraceBuffer<T>(T);
+
 pub fn trace_ray(
     start: Vector3,
     end: Vector3,
@@ -343,7 +347,7 @@ pub fn trace_ray(
     server_funcs: &ServerFunctions,
     engine_funcs: &EngineFunctions,
 ) -> CGameTrace {
-    let ray = Ray {
+    let ray = TraceBuffer(Ray {
         start: VectorAligned { vec: start, w: 0. },
         delta: VectorAligned {
             vec: end - start,
@@ -363,8 +367,8 @@ pub fn trace_ray(
         is_smth: false,
         flags: 0,
         unk8: 0,
-    };
-    let mut result = MaybeUninit::zeroed();
+    });
+    let mut result = TraceBuffer(MaybeUninit::zeroed());
 
     let filter: *const CTraceFilterSimple = &CTraceFilterSimple {
         vtable: server_funcs.simple_filter_vtable,
@@ -380,14 +384,14 @@ pub fn trace_ray(
         (engine_funcs.trace_ray_filter)(
             // what why is there a deref here?
             *(server_funcs.ctraceengine) as *const c_void,
-            &ray,
+            &ray.0,
             contents.bits(),
             filter.cast(),
-            result.as_mut_ptr(),
+            result.0.as_mut_ptr(),
         );
     }
 
-    unsafe { result.assume_init() }
+    unsafe { result.0.assume_init() }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -402,15 +406,13 @@ pub fn trace_hull(
     server_funcs: &ServerFunctions,
     engine_funcs: &EngineFunctions,
 ) -> CGameTrace {
-    let mut ray = unsafe {
-        let mut ray = MaybeUninit::zeroed();
-        (server_funcs.create_trace_hull)(ray.as_mut_ptr(), &start, &end, &min, &max);
-        ray.assume_init()
-    };
+    let mut ray = TraceBuffer(MaybeUninit::<Ray>::zeroed());
+    unsafe {
+        (server_funcs.create_trace_hull)(ray.0.as_mut_ptr(), &start, &end, &min, &max);
+        ray.0.assume_init_mut().is_smth = false;
+    }
 
-    ray.is_smth = false;
-
-    let mut result = MaybeUninit::zeroed();
+    let mut result = TraceBuffer(MaybeUninit::zeroed());
 
     let filter: *const CTraceFilterSimple = &CTraceFilterSimple {
         vtable: server_funcs.simple_filter_vtable,
@@ -426,14 +428,14 @@ pub fn trace_hull(
         (engine_funcs.trace_ray_filter)(
             // what why is there a deref here?
             *(server_funcs.ctraceengine) as *const c_void,
-            &ray,
+            ray.0.as_ptr(),
             contents.bits(),
             filter.cast(),
-            result.as_mut_ptr(),
+            result.0.as_mut_ptr(),
         );
     }
 
-    unsafe { result.assume_init() }
+    unsafe { result.0.assume_init() }
 }
 
 pub fn is_alive(ent: &CBaseEntity) -> bool {

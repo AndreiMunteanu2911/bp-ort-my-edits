@@ -1,4 +1,3 @@
-use itertools::Itertools;
 use rrplug::{
     bindings::class_types::{cbaseentity::CBaseEntity, cplayer::CPlayer},
     high::vector::Vector3,
@@ -8,7 +7,6 @@ use std::mem::MaybeUninit;
 
 use crate::{
     bindings::{Action, CGameTrace, CTraceFilterSimple, CUserCmd, Ray, VectorAligned},
-    interfaces::ENGINE_INTERFACES,
     navmesh::RECAST_DETOUR,
 };
 
@@ -18,6 +16,9 @@ pub(super) const GROUND_OFFSET: Vector3 = Vector3::new(0., 0., 20.);
 pub(super) const BOT_VISON_RANGE: f32 = 3000.;
 pub(super) const BOT_PATH_NODE_RANGE: f32 = 45.;
 pub(super) const BOT_PATH_RECAL_RANGE: f32 = 600.;
+
+#[repr(C, align(16))]
+struct TraceBuffer<T>(T);
 
 pub fn look_at(origin: Vector3, target: Vector3) -> Vector3 {
     let diff = target - origin;
@@ -39,7 +40,6 @@ pub fn path_to_target(
     helper: &CUserCmdHelper,
 ) -> bool {
     let dt_funcs = RECAST_DETOUR.wait();
-    let debug = ENGINE_INTERFACES.wait().debug_overlay;
     let Some(nav) = local_data.nav_query.as_mut() else {
         log::warn!("null nav");
         return false;
@@ -50,20 +50,6 @@ pub fn path_to_target(
     {
         return false;
     }
-
-    _ = nav
-        .path_points
-        .last()
-        .map(|point| unsafe { debug.AddLineOverlay(&origin, point, 0, 255, 0, true, 0.1) });
-    nav.path_points
-        .iter()
-        .cloned()
-        .tuple_windows()
-        .for_each(|(p1, p2)| unsafe { debug.AddLineOverlay(&p1, &p2, 0, 255, 0, true, 0.5) });
-    _ = nav
-        .path_points
-        .last()
-        .map(|point| unsafe { debug.AddLineOverlay(point, &target_pos, 0, 255, 0, true, 0.1) });
 
     if nav
         .end_point
@@ -304,8 +290,8 @@ pub fn view_rate(
     const TRACE_COLLISION_GROUP_BLOCK_WEAPONS: i32 = 0x12; // 18
 
     // should maybe revist the consturction of ray
-    let mut result: MaybeUninit<CGameTrace> = MaybeUninit::zeroed();
-    let mut ray = Ray {
+    let mut result: TraceBuffer<MaybeUninit<CGameTrace>> = TraceBuffer(MaybeUninit::zeroed());
+    let mut ray = TraceBuffer(Ray {
         start: VectorAligned { vec: v1, w: 0. },
         delta: VectorAligned {
             vec: v2 - v1 + GROUND_OFFSET,
@@ -325,7 +311,7 @@ pub fn view_rate(
         is_smth: false,
         flags: 0,
         unk8: 0,
-    };
+    });
 
     if corretness {
         let filter: *const CTraceFilterSimple = &CTraceFilterSimple {
@@ -340,23 +326,23 @@ pub fn view_rate(
         unsafe {
             (helper.engine_funcs.trace_ray_filter)(
                 (*helper.sv_funcs.ctraceengine) as *const libc::c_void,
-                &mut ray,
+                &mut ray.0,
                 TRACE_MASK_SHOT as u32,
                 filter.cast(),
-                result.as_mut_ptr(),
+                result.0.as_mut_ptr(),
             )
         };
     } else {
         unsafe {
             (helper.engine_funcs.trace_ray)(
                 (*helper.sv_funcs.ctraceengine) as *const libc::c_void,
-                &mut ray,
+                &mut ray.0,
                 TRACE_MASK_SHOT as u32,
-                result.as_mut_ptr(),
+                result.0.as_mut_ptr(),
             )
         };
     }
-    let result = unsafe { result.assume_init() };
+    let result = unsafe { result.0.assume_init() };
 
     if !result.start_solid && result.fraction_left_solid == 0.0 {
         (result.fraction, result.hit_ent)

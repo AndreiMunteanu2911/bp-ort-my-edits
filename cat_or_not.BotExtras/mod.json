@@ -1,7 +1,7 @@
 {
   "Name": "cat_or_not.BotExtras",
-  "Description": "",
-  "Version": "0.1.7",
+  "Description": "Private-match bot autofill and randomized bot profiles",
+  "Version": "0.1.8",
   "LoadPriority": 1,
   "ConVars": [
     {
@@ -12,6 +12,18 @@
       "Name": "auto_select_gamemode",
       "DefaultValue": "1"
     },
+    {
+      "Name": "bot_prefer_octbots",
+      "DefaultValue": "1"
+    },
+    {
+      "Name": "bot_private_autofill",
+      "DefaultValue": "1"
+    },
+    {
+      "Name": "bot_random_profiles",
+      "DefaultValue": "1"
+    }
   ],
   "Scripts": [
     {
@@ -41,14 +53,14 @@
       "ServerCallback": {
         "After": "Init_botTicTacToe"
       }
-    },
+    }
   ],
   "PluginDependencies": [
-    "RRPLUG_TEST",
     "BP_ORT",
+    "OCTBOTS",
     "SQHOOK"
   ],
-	"Dependencies": {
-		"CAT_OR_NOT_UTILS": "cat_or_not's Utils"
-	},
+  "Dependencies": {
+    "CAT_OR_NOT_UTILS": "cat_or_not's Utils"
+  }
 }

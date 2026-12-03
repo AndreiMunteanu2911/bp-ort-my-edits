@@ -44,7 +44,9 @@ void function Init_botTicTacToe()
 
 #if BP_ORT && CAT_OR_NOT_UTILS
 void function ClientConnected(entity player) {
-	if (player.IsBot())
+	if ( player.IsBot() && file.active
+		&& ( StartsWith( player.GetPlayerName(), "x_" ) || StartsWith( player.GetPlayerName(), "o_" )
+			|| player.GetPlayerName() == "vrag" ) )
 		file.connected++
 }
 
@@ -74,16 +76,24 @@ void function GameSetup(entity player)
 	for(int i = 1; i <= bots; i++)
 	{ 
 		if (bots == i)
-			BotSpawn("vrag")
+			BotQueueSpawn("vrag")
 		else if (i <= (bots - 1) / 2)
-			BotSpawn("x_" + i)
+			BotQueueSpawn("x_" + i)
 		else
-			BotSpawn("o_" + i)
+			BotQueueSpawn("o_" + i)
 	}
 
-	while(file.connected == bots - 1)
+	float timeout = Time() + 10.0
+	while ( file.connected < bots && Time() < timeout )
 	{
-		wait 0
+		WaitFrame()
+	}
+	if ( file.connected < bots )
+	{
+		file.light_friend.Destroy()
+		file.light_vrag.Destroy()
+		file.active = false
+		return
 	}
 
 	foreach (entity bot in GetPlayerArray())

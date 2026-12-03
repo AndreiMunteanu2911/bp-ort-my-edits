@@ -1,8 +1,5 @@
-use super::{choose_team, get_bot_name, spawn_fake_player};
-use crate::{
-    bots::cmds_interface::cstring_to_string, interfaces::ENGINE_INTERFACES,
-    utils::iterate_c_array_sized,
-};
+use super::{choose_team, get_bot_name, spawn_fake_player, with_locked_string_tables};
+use crate::utils::iterate_c_array_sized;
 use once_cell::sync::OnceCell;
 use rrplug::{
     bindings::class_types::cbaseentity::CBaseEntity,
@@ -37,6 +34,7 @@ pub struct ManagerData {
     min: u32,
     state: BotManagerState,
     active: bool,
+    private_fill: u32,
     bots_to_spawn: u32,
     bots_to_remove: u32,
 }
@@ -49,6 +47,7 @@ impl Default for ManagerData {
             min: 2,
             state: BotManagerState::Inactive,
             active: false,
+            private_fill: 0,
             bots_to_spawn: 0,
             bots_to_remove: 0,
         }
@@ -57,10 +56,19 @@ impl Default for ManagerData {
 
 impl ManagerData {
     pub fn is_enabled(&self) -> bool {
-        matches!(
+        self.private_fill != 0 || matches!(
             self.state,
             BotManagerState::Active | BotManagerState::RemoveOnly
         )
+    }
+
+    pub fn reset_match(&mut self) {
+        self.active = false;
+        self.private_fill = 0;
+    }
+
+    pub fn private_capacity(&self) -> Option<u32> {
+        (self.private_fill != 0).then_some(self.private_fill)
     }
 }
 
@@ -68,6 +76,7 @@ pub fn register_manager_sq_functions() {
     register_sq_functions(sq_bot_manager_max);
     register_sq_functions(sq_bot_manager_target);
     register_sq_functions(sq_bot_manager_min);
+    register_sq_functions(sq_private_bot_fill);
 }
 
 pub fn register_manager_vars(_: &EngineData, token: EngineToken) {
@@ -137,28 +146,17 @@ pub fn register_manager_vars(_: &EngineData, token: EngineToken) {
 }
 
 fn kick_player(engine_funcs: &EngineFunctions) {
-    // remove extra bots
-    let engine_server = ENGINE_INTERFACES.wait().engine_server;
-
-    unsafe { engine_server.LockNetworkStringTables(true) };
-
-    unsafe {
-        let result = iterate_c_array_sized::<_, 32>(engine_funcs.client_array.into())
-            .find(|client| client.m_nSignonState == SignonState::FULL && client.m_bFakePlayer);
-
-        match result {
-            None => {
-                return;
-            }
-            Some(client) => (engine_funcs.cclient_disconnect)(
+    let client = unsafe { iterate_c_array_sized::<_, 32>(engine_funcs.client_array.into()) }
+        .find(|client| client.m_nSignonState == SignonState::FULL && client.m_bFakePlayer);
+    if let Some(client) = client {
+        with_locked_string_tables(|| unsafe {
+            (engine_funcs.cclient_disconnect)(
                 (client as *const CClient).cast_mut(),
                 1,
                 c"enough bots we have".as_ptr().cast(),
-            ),
-        }
+            )
+        });
     }
-
-    unsafe { engine_server.LockNetworkStringTables(false) };
 }
 
 pub fn check_player_amount(plugin: &super::Bots, token: EngineToken) -> Result<(), &'static str> {
@@ -168,6 +166,7 @@ pub fn check_player_amount(plugin: &super::Bots, token: EngineToken) -> Result<(
     let server_funcs = SERVER_FUNCTIONS
         .get()
         .ok_or("failed to get server functions")?;
+    let capacity = plugin.spawn_capacity();
     let mut manager_data = plugin.manager_data.lock();
 
     // fix any issues with max and target begin higher
@@ -190,7 +189,8 @@ pub fn check_player_amount(plugin: &super::Bots, token: EngineToken) -> Result<(
             //kick_player(engine_funcs);
             manager_data.active = false;
             return Ok(());
-        } else if manager_data.active
+        } else if manager_data.private_fill != 0
+            || manager_data.active
             || (0..32)
                 .filter_map(|i| (server_funcs.get_player_by_index)(i + 1).as_mut())
                 .any(|player| (server_funcs.is_alive)(nudge_type::<&CBaseEntity>(player)) != 0)
@@ -217,6 +217,8 @@ pub fn check_player_amount(plugin: &super::Bots, token: EngineToken) -> Result<(
 
     manager_data.bots_to_spawn = if matches!(manager_data.state, BotManagerState::RemoveOnly) {
         0
+    } else if manager_data.private_fill != 0 {
+        if real_players == 0 { 0 } else { capacity.saturating_sub(total_players) }
     } else if real_players == 0 {
         0
     } else if total_players < manager_data.target {
@@ -228,12 +230,15 @@ pub fn check_player_amount(plugin: &super::Bots, token: EngineToken) -> Result<(
         real_players + manager_data.min - total_players
     } else {
         0
-    };
+    }.min(capacity.saturating_sub(total_players));
+    let removal_limit = if manager_data.private_fill != 0 { capacity } else { manager_data.max };
     manager_data.bots_to_remove = total_players
-        .saturating_sub(manager_data.max)
+        .saturating_sub(removal_limit)
         .max((real_players == 0) as u32 * fake_playes);
 
-    match (manager_data.bots_to_spawn, manager_data.bots_to_remove) {
+    let counts = (manager_data.bots_to_spawn, manager_data.bots_to_remove);
+    drop(manager_data);
+    match counts {
         (1.., _) => {
             // add bots
             spawn_fake_player(
@@ -246,12 +251,22 @@ pub fn check_player_amount(plugin: &super::Bots, token: EngineToken) -> Result<(
             );
         }
         (0, _r @ 1..) => {
+            plugin.spawn_pacing.lock().next_at = std::time::Instant::now() + super::SpawnPacing::INTERVAL;
             kick_player(engine_funcs);
         }
 
         _ => {}
     }
     Ok(())
+}
+
+#[rrplug::sqfunction(VM = "SERVER", ExportName = "SetPrivateBotFill")]
+fn sq_private_bot_fill(target: i32) {
+    let bots = &crate::PLUGIN.wait().bots;
+    bots.manager_data.lock().private_fill = target.clamp(0, super::CLIENT_SLOTS as i32) as u32;
+    if target > 0 {
+        log::info!("private match bot fill uses {} slots (requested {target})", bots.spawn_capacity());
+    }
 }
 
 #[rrplug::convar]

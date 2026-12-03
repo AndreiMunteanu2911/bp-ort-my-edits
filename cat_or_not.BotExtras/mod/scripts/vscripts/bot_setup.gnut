@@ -4,27 +4,53 @@ global function SpawnNBots
 global function CodeCallBack_Test
 #endif
 
+#if BP_ORT
+struct BotProfile
+{
+	int titanSlot
+	bool hasBackup
+}
+
+#endif
+
 struct {
-	entity imcFlagSpawn
-	entity imcFlag	
-	entity militiaFlagSpawn
-	entity militiaFlag
-	int botCount
-	array<vector> cachedPos
+#if BP_ORT
+	table<entity, BotProfile> profiles = {}
+	table<string, array<ItemDisplayData> > catalog = {}
+	bool enteredPlaying = false
+	bool launchedFromPrivateLobby = false
+	float openingTitanFillUntil = 0.0
+#endif
 	array<array<vector> > tasks
 } file
 
 void function Init_botSetup()
 {
     #if BP_ORT
-    AddCallback_OnPlayerRespawned( SetBotLoadout )
-	AddCallback_OnClientConnected( SetBotLoadout )
-	AddCallback_OnClientConnected( RunBotTitanFall )
+	if ( IsLobby() )
+	{
+		BotRecordPrivateLobby( IsPrivateMatch() || GetCurrentPlaylistName() == "private_match" )
+		return
+	}
+
+	file.launchedFromPrivateLobby = BotTakePrivateLobby()
+
+	AddCallback_OnClientConnected( StartBotMatchServices )
+	AddCallback_OnClientDisconnected( ForgetBotProfile )
+	AddCallback_OnPlayerKilled( ChooseNextBotLoadout )
+	AddCallback_GameStateEnter( eGameState.Playing, BeginPrivateBotFill )
+	AddCallback_GameStateEnter( eGameState.Prematch, EndPrivateBotFill )
+	AddCallback_GameStateEnter( eGameState.WinnerDetermined, EndPrivateBotFill )
+	AddCallback_GameStateEnter( eGameState.SwitchingSides, EndPrivateBotFill )
+	AddCallback_GameStateEnter( eGameState.Postmatch, EndPrivateBotFill )
 	AddCallback_OnClientConnected( DecideTeamBots )
+	AddCallback_OnClientConnected( TrySpawnOpeningRoundBot )
 	AddCallback_OnClientConnected( MaybeRunTask )
 
 	AddClientCommandCallback( "test_script_navs", TestScriptNavs )
+#if OCTBOTS
 	AddClientCommandCallback( "test_script_oct", TestScriptOct )
+#endif
 	AddClientCommandCallback( "test_script_navs_random", TestScriptNavsRandom )
 	AddClientCommandCallback( "bot_task", NewTask )
 	AddClientCommandCallback( "bump", BumpEveryone )
@@ -40,6 +66,13 @@ void function Init_botSetup()
 
 #if BP_ORT
 void function SelectCmdType() {
+	#if OCTBOTS
+	if ( GetConVarBool( "bot_prefer_octbots" ) )
+	{
+		SetConVarInt( "bot_cmds_type", 100 )
+		return
+	}
+	#endif
 	int aiType = 6;
 	switch ( GAMETYPE )
 	{
@@ -63,140 +96,366 @@ void function SelectCmdType() {
 	SetConVarInt("bot_cmds_type", aiType)
 }
 
-void function RunBotTitanFall( entity bot ) {
+void function BeginPrivateBotFill()
+{
+	if ( ( file.launchedFromPrivateLobby || IsPrivateMatch() ) && GetConVarBool( "bot_private_autofill" ) )
+	{
+		int target = GetCurrentPlaylistVarInt( "max_players", 32 )
+		SetPrivateBotFill( target )
+		printt( "BotExtras private match autofill enabled with slot limit", target )
+		if ( !file.enteredPlaying && GAMETYPE == LAST_TITAN_STANDING )
+			file.openingTitanFillUntil = Time() + 16.0
+	}
+	file.enteredPlaying = true
+}
+
+void function EndPrivateBotFill()
+{
+	SetPrivateBotFill( 0 )
+	file.openingTitanFillUntil = 0.0
+}
+
+void function TrySpawnOpeningRoundBot( entity bot )
+{
+	if ( bot.IsBot() && Time() < file.openingTitanFillUntil && !RespawnsEnabled() )
+		thread SpawnOpeningRoundTitan( bot )
+}
+
+void function SpawnOpeningRoundTitan( entity bot )
+{
+	// The stock late-join callback initially makes these bots spectators.
+	bot.EndSignal( "OnDestroy" )
+	WaitFrame()
+	if ( GetGameState() == eGameState.Playing && Time() < file.openingTitanFillUntil && !IsAlive( bot ) )
+		RespawnAsTitan( bot )
+}
+
+void function StartBotMatchServices( entity bot )
+{
+	if ( bot.IsBot() )
+		thread RunBotMatchServices( bot )
+}
+
+void function RunBotMatchServices( entity bot )
+{
+	bot.EndSignal( "OnDestroy" )
+	// Loadout setters queue end-of-frame work. Let the native connection callback finish first.
+	wait RandomFloatRange( 0.1, 0.3 )
+	AssignBotProfile( bot )
+
+	float nextTitanCheck = Time() + RandomFloatRange( 3.0, 6.0 )
+	while ( true )
+	{
+		if ( GetGameState() == eGameState.Playing && IsAlive( bot ) && !bot.IsTitan() )
+		{
+			BotSetBatteryState( bot, PlayerHasBattery( bot ) )
+			if ( Time() >= nextTitanCheck )
+			{
+				nextTitanCheck = Time() + RandomFloatRange( 3.0, 6.0 )
+				if ( Riff_TitanAvailability() != eTitanAvailability.Never && IsReplacementTitanAvailable( bot ) )
+					CodeCallback_ClientCommand( bot, [ "ClientCommand_RequestTitan" ] )
+			}
+		}
+		else
+		{
+			BotSetBatteryState( bot, false )
+		}
+		wait 0.7
+	}
+}
+
+void function AssignBotProfile( entity bot )
+{
+	if ( !bot.IsBot() || bot in file.profiles || !GetConVarBool( "bot_random_profiles" ) )
+		return
+
+	BotProfile profile
+	profile.titanSlot = GetPersistentSpawnLoadoutIndex( bot, "titan" )
+	file.profiles[bot] <- profile
+
+	try
+	{
+		// Mix first-time players, regulars, and occasional high-generation veterans.
+		int roll = RandomInt( 100 )
+		int generation = roll < 30 ? 1 : (roll < 85 ? RandomInt( 8 ) + 2 : RandomInt( 41 ) + 10)
+		int xp = RandomInt( PlayerGetMaxXPPerGen() )
+		bot.SetPersistentVar( "gen", minint( generation, MAX_GEN ) )
+		bot.SetPersistentVar( "xp", xp )
+		bot.SetPersistentVar( "previousXP", xp )
+		bot.GenChanged()
+		bot.XPChanged()
+	}
+	catch ( progressionError )
+	{
+		printt( "BotExtras could not assign progression to", bot.GetPlayerName(), progressionError )
+	}
+
+	try
+	{
+		string banner = BotPickRef( bot, eItemTypes.CALLING_CARD )
+		if ( banner != "" )
+			PlayerCallingCard_SetActiveByRef( bot, banner )
+		string icon = BotPickRef( bot, eItemTypes.CALLSIGN_ICON )
+		if ( icon != "" )
+			PlayerCallsignIcon_SetActiveByRef( bot, icon )
+	}
+	catch ( callsignError )
+	{
+		printt( "BotExtras could not assign a callsign to", bot.GetPlayerName(), callsignError )
+	}
+
+	try
+	{
+		GenerateBotPilotLoadout( bot, 0 )
+		SetPersistentSpawnLoadoutIndex( bot, "pilot", 0 )
+		GenerateBotPilotLoadout( bot, 1 )
+		profile.hasBackup = true
+		file.profiles[bot] = profile
+	}
+	catch ( pilotLoadoutError )
+	{
+		printt( "BotExtras could not finish pilot loadouts for", bot.GetPlayerName(), pilotLoadoutError )
+	}
+
+	try
+	{
+		array<int> titanSlots
+		array<string> allowedTitans = GetAllowedTitanSetFiles()
+		for ( int i = 0; i < NUM_PERSISTENT_TITAN_LOADOUTS; i++ )
+		{
+			if ( allowedTitans.len() == 0 || allowedTitans.contains( GetDefaultTitanLoadout( i ).setFile ) )
+				titanSlots.append( i )
+		}
+		if ( titanSlots.len() > 0 )
+		{
+			profile.titanSlot = titanSlots.getrandom()
+			file.profiles[bot] = profile
+			SetPersistentSpawnLoadoutIndex( bot, "titan", profile.titanSlot )
+			GenerateBotTitanLoadout( bot, profile.titanSlot )
+		}
+	}
+	catch ( titanLoadoutError )
+	{
+		printt( "BotExtras could not finish a Titan loadout for", bot.GetPlayerName(), titanLoadoutError )
+	}
+}
+
+void function ForgetBotProfile( entity bot )
+{
+	if ( bot in file.profiles )
+		delete file.profiles[bot]
+}
+
+void function ChooseNextBotLoadout( entity victim, entity attacker, var damageInfo )
+{
+	if ( victim in file.profiles && file.profiles[victim].hasBackup && GetConVarBool( "bot_random_profiles" ) )
+		SetPersistentSpawnLoadoutIndex( victim, "pilot", RandomInt( 100 ) < 18 ? 1 : 0 )
+}
+
+array<ItemDisplayData> function BotCatalog( int itemType, string parentRef )
+{
+	string key = itemType.tostring() + ":" + parentRef
+	if ( !( key in file.catalog ) )
+		file.catalog[key] <- GetVisibleItemsOfType( itemType, parentRef, false )
+	return file.catalog[key]
+}
+
+bool function BotUnlockItem( entity bot, string ref, string parentRef = "" )
+{
+	if ( ref == "" || ref == "none" )
+		return false
+
+	if ( DevEverythingUnlocked( bot ) )
+		return true
+
+	try
+	{
+		bool locked = parentRef == "" ? IsItemLocked( bot, ref ) : IsSubItemLocked( bot, ref, parentRef )
+		if ( !locked )
+			return true
+
+		// Unlock selected catalog entries on this fake client's match persistence.
+		SetItemOwned( bot, ref, parentRef, false )
+		return parentRef == "" ? !IsItemLocked( bot, ref ) : !IsSubItemLocked( bot, ref, parentRef )
+	}
+	catch ( error )
+	{
+		return false
+	}
+}
+
+string function BotPickRef( entity bot, int itemType, string parentRef = "", string excluded = "" )
+{
+	array<ItemDisplayData> options = BotCatalog( itemType, parentRef )
+	if ( options.len() == 0 )
+		return ""
+
+	int first = RandomInt( options.len() )
+	for ( int i = 0; i < options.len(); i++ )
+	{
+		string ref = options[(first + i) % options.len()].ref
+		if ( ref != excluded && BotUnlockItem( bot, ref, parentRef ) )
+			return ref
+	}
+	return ""
+}
+
+void function SetBotPersistentLoadoutValue( entity bot, string loadout, int slot, string property, string value )
+{
 	if ( !bot.IsBot() )
 		return
-	
-	thread RunBotTitanFallThreaded( bot )
-}
 
-void function RunBotTitanFallThreaded( entity bot ) {
-	bot.EndSignal("OnDestroy")
-	return
-
-	for(;;) {
-		if ( PlayerEarnMeter_GetOwnedFrac( bot ) == 1.0 ) {
-			thread CreateTitanForPlayerAndHotdrop( bot, GetTitanReplacementPoint( bot, false ) )
-
-			float oldRewardFrac = PlayerEarnMeter_GetRewardFrac( bot )
-			PlayerEarnMeter_Reset( bot )
-			PlayerEarnMeter_SetRewardFrac( bot, oldRewardFrac )
-			PlayerEarnMeter_EnableReward( bot )
-
-			if ( PlayerEarnMeter_GetRewardFrac( bot ) != 0 )
-				PlayerEarnMeter_EnableReward( bot )
-			
-			ClearTitanAvailable( bot )
-		}
-
-		wait 5
+	var propertyEnum = null
+	if ( loadout == "pilot" )
+	{
+		if ( !IsValidPilotLoadoutIndex( slot ) || !IsValidPilotLoadoutProperty( property ) )
+			return
+		propertyEnum = GetPilotLoadoutPropertyEnum( property )
 	}
-}
-
-void function SetBotLoadout( entity bot ) {
-	if ( !bot.IsBot() )
+	else if ( loadout == "titan" )
+	{
+		if ( !IsValidTitanLoadoutIndex( slot ) || !IsValidTitanLoadoutProperty( property ) )
+			return
+		propertyEnum = GetTitanLoadoutPropertyEnum( property )
+	}
+	else
+	{
 		return
-	
-	int settingsNum = RandomIntRange(0,7)
-	SetPersistentSpawnLoadoutIndex( bot, "titan", settingsNum )
+	}
 
-	SetPersistentSpawnLoadoutIndex( bot, "pilot", RandomIntRange(0,9) )
-}
-
-void function DecideTeamBots( entity player ) {
-	if ( ( GAMETYPE != MARKED_FOR_DEATH && GAMETYPE != CAPTURE_THE_FLAG && GAMETYPE != LAST_TITAN_STANDING) || !GetConVarBool( "play_against_bots" ) )
+	if ( value == "none" )
+		value = ""
+	if ( propertyEnum != null && !PersistenceEnumValueIsValid( expect string( propertyEnum ), value ) )
+		return
+	if ( value != "" && LoadoutPropertyRequiresItemValidation( property )
+		&& FailsLoadoutValidationCheck( bot, loadout, slot, property, value ) )
+		return
+	if ( !IsLoadoutSubitemValid( bot, loadout, slot, property, value ) )
 		return
 
-	if ( GAMETYPE == CAPTURE_THE_FLAG && !IsValid( file.imcFlag ) )
-	{
-		file.imcFlag  = GetGlobalNetEnt( "imcFlag" )
-		file.imcFlagSpawn = GetGlobalNetEnt( "imcFlagHome" )
-		file.militiaFlag = GetGlobalNetEnt( "milFlag" )
-		file.militiaFlagSpawn = GetGlobalNetEnt( "milFlagHome" ) 
-	}
-
-	if ( player.IsBot() )
-	{
-		file.botCount++
-
-		SetTeam( player, TEAM_IMC )
-		
-		if ( GAMETYPE == CAPTURE_THE_FLAG ) {
-			switch ( file.botCount % 4 ) {
-				case 0:
-				case 1:
-					BotSetSimulationType( player, 7 )
-					thread CTFBotThinkProtect( player, file.botCount )
-					break
-				case 2:
-					BotSetSimulationType( player, 7 )
-					thread CTFBotThinkAttack( player, file.botCount )
-					break
-				case 3:
-					BotSetSimulationType( player, 6 )
-					break
-			}
-			
-			
-		}
-	} else {
-		SetTeam( player, TEAM_MILITIA )
-	} 	
+	// Fake clients consume these slots at spawn and have no loadout menu to refresh.
+	SetPlayerPersistentVarWithoutValidation( bot, loadout, slot, property, value )
+	ResolveInvalidLoadoutChildValues( bot, loadout, slot, property, value )
+	ValidateSkinAndCamoIndexesAsAPair( bot, loadout, slot, property, value )
+	if ( property == "primaryAttachment" && value == "threat_scope" )
+		SetPlayerPersistentVarWithoutValidation( bot, loadout, slot, "primaryMod2", "" )
 }
 
-void function CTFBotThinkProtect( entity bot, int botId ) {
-	bot.EndSignal("OnDestroy")
-	// svGlobal.levelEnt.EndSignal( "GameStateChanged" )
-
-	for(;;) {
-		BotSetSimulationType( bot, 7 )
-		if ( GetGameState() == eGameState.Playing || !IsValid(file.imcFlag) || !IsValid(file.militiaFlag) || !IsValid(file.militiaFlagSpawn) || !IsValid(file.imcFlagSpawn) ) {
-			wait 1
-			continue
-		}
-		
-		float radius = 60.
-		if ( distance( file.imcFlag.GetOrigin(), file.imcFlagSpawn.GetOrigin() ) < 50. ) {
-			radius = 300.
-		}
-
-		array<vector> points = NavMesh_RandomPositions(file.imcFlag.GetOrigin(), HULL_HUMAN, 1, 0, radius );
-		BotSetTargetPos(bot, points.len() > 0 ? points.getrandom() : file.imcFlag.GetOrigin() )
-
-		wait 1
-	}
+void function BotSetLoadoutItem( entity bot, string loadout, int slot, string property, int itemType, string parentRef = "" )
+{
+	string item = BotPickRef( bot, itemType, parentRef )
+	if ( item != "" )
+		SetBotPersistentLoadoutValue( bot, loadout, slot, property, item )
 }
 
-void function CTFBotThinkAttack( entity bot, int botId ) {
-	bot.EndSignal("OnDestroy")
+void function GenerateBotPilotLoadout( entity bot, int slot )
+{
+	foreach ( string property in [ "suit", "race", "primary", "ordnance", "passive1", "passive2", "execution" ] )
+		BotSetLoadoutItem( bot, "pilot", slot, property, GetItemTypeFromPilotLoadoutProperty( property ) )
 
-	for(;;) {
-		BotSetSimulationType( bot, 7 )
-		if ( GetGameState() == eGameState.Playing || !IsValid(file.imcFlag) || !IsValid(file.militiaFlag) || !IsValid(file.imcFlagSpawn) || !IsValid(file.militiaFlagSpawn) ) {
-			wait 1
-			continue
+	// Keep the equipped sidearm and anti-Titan weapon in their existing categories.
+	array<ItemDisplayData> sidearms = BotCatalog( eItemTypes.PILOT_SECONDARY, "" )
+	foreach ( string property in [ "secondary", "weapon3" ] )
+	{
+		string current = GetPersistentLoadoutValue( bot, "pilot", slot, property )
+		array<string> compatible
+		foreach ( ItemDisplayData item in sidearms )
+		{
+			if ( ItemsInSameMenuCategory( current, item.ref ) )
+				compatible.append( item.ref )
 		}
-
-		if ( distance( file.militiaFlag.GetOrigin(), file.militiaFlagSpawn.GetOrigin() ) < 20. ) {
-			array<vector> points = NavMesh_RandomPositions(file.militiaFlag.GetOrigin(), HULL_HUMAN, 1, 0, 50. );
-			BotSetTargetPos(bot, points.len() > 0 ? points[0] : file.militiaFlag.GetOrigin() )
-
-			// printt(distance( file.militiaFlag.GetOrigin(), bot.GetOrigin() ), bot.GetPlayerName())
-			if ( distance( file.militiaFlag.GetOrigin(), bot.GetOrigin() ) <= 70. ) {
-				CodeCallback_OnTouchHealthKit( bot, file.militiaFlag )
-				bot.SetVelocity(<500, 0, 500>)
-			}
-		} else {
-			array<vector> points = NavMesh_RandomPositions(file.imcFlagSpawn.GetOrigin(), HULL_HUMAN, 1, 0, 50. );
-			BotSetTargetPos(bot, points.len() > 0 ? points.getrandom() : file.imcFlagSpawn.GetOrigin() )
-
-			if ( distance( file.imcFlagSpawn.GetOrigin(), bot.GetOrigin() ) <= 70. ) {
-				bot.SetOrigin( file.imcFlagSpawn.GetOrigin() + <0, 0, 20> )
-				bot.SetVelocity(<500, 0, 500>)
-			}
+		if ( compatible.len() > 0 )
+		{
+			string weapon = compatible.getrandom()
+			if ( BotUnlockItem( bot, weapon ) )
+				SetBotPersistentLoadoutValue( bot, "pilot", slot, property, weapon )
 		}
-		wait 1
 	}
+
+	foreach ( string property in [ "primary", "secondary", "weapon3" ] )
+	{
+		string weapon = GetPersistentLoadoutValue( bot, "pilot", slot, property )
+		if ( !IsRefValid( weapon ) )
+			continue
+		if ( property == "primary" )
+			BotSetLoadoutItem( bot, "pilot", slot, "primaryAttachment", eItemTypes.PILOT_PRIMARY_ATTACHMENT, weapon )
+
+		string mod1 = BotPickRef( bot, GetItemTypeFromPilotLoadoutProperty( property + "Mod1" ), weapon )
+		string mod2 = BotPickRef( bot, GetItemTypeFromPilotLoadoutProperty( property + "Mod2" ), weapon, mod1 )
+		SetBotPersistentLoadoutValue( bot, "pilot", slot, property + "Mod2", "" )
+		SetBotPersistentLoadoutValue( bot, "pilot", slot, property + "Mod1", mod1 )
+		SetBotPersistentLoadoutValue( bot, "pilot", slot, property + "Mod2", mod2 )
+		BotSetLoadoutItem( bot, "pilot", slot, property + "Mod3", eItemTypes.PILOT_WEAPON_MOD3, weapon )
+		ApplyBotWeaponCosmetic( bot, slot, property, weapon )
+	}
+
+	string camo = BotPickRef( bot, eItemTypes.CAMO_SKIN_PILOT )
+	if ( camo != "" )
+		SetBotPersistentLoadoutValue( bot, "pilot", slot, "camoIndex", GetItemPersistenceId( camo ).tostring() )
+}
+
+void function ApplyBotWeaponCosmetic( entity bot, int slot, string property, string weapon )
+{
+	array<ItemDisplayData> skins = BotCatalog( eItemTypes.WEAPON_SKIN, weapon )
+	if ( skins.len() > 0 && RandomInt( 2 ) == 0 )
+	{
+		ItemDisplayData skin = skins.getrandom()
+		if ( "skinIndex" in skin.i && BotUnlockItem( bot, skin.ref, weapon ) )
+		{
+			int skinIndex = expect int( skin.i.skinIndex )
+			SetBotPersistentLoadoutValue( bot, "pilot", slot, property + "SkinIndex", skinIndex.tostring() )
+			return
+		}
+	}
+	string camo = BotPickRef( bot, eItemTypes.CAMO_SKIN, weapon )
+	if ( camo != "" )
+		SetBotPersistentLoadoutValue( bot, "pilot", slot, property + "CamoIndex", GetItemPersistenceId( camo, weapon ).tostring() )
+}
+
+void function GenerateBotTitanLoadout( entity bot, int slot )
+{
+	TitanLoadoutDef defaults = GetDefaultTitanLoadout( slot )
+	string titan = defaults.titanClass
+	string setFile = defaults.setFile
+	foreach ( string property in [ "passive1", "passive2", "passive3", "passive4", "passive5", "passive6", "titanExecution" ] )
+	{
+		int itemType = GetItemTypeFromTitanLoadoutProperty( property, setFile )
+		if ( itemType != eItemTypes.NOT_LOADOUT )
+			BotSetLoadoutItem( bot, "titan", slot, property, itemType, IsSubItemType( itemType ) ? titan : "" )
+	}
+
+	array<ItemDisplayData> noseArt = BotCatalog( eItemTypes.TITAN_NOSE_ART, titan )
+	if ( noseArt.len() > 0 )
+	{
+		ItemDisplayData decal = noseArt.getrandom()
+		if ( "decalIndex" in decal.i && BotUnlockItem( bot, decal.ref, titan ) )
+		{
+			int index = expect int( decal.i.decalIndex )
+			SetBotPersistentLoadoutValue( bot, "titan", slot, "decalIndex", index.tostring() )
+		}
+	}
+
+	array<ItemDisplayData> warpaints = BotCatalog( eItemTypes.TITAN_WARPAINT, titan )
+	if ( warpaints.len() > 0 && RandomInt( 2 ) == 0 )
+	{
+		ItemDisplayData paint = warpaints.getrandom()
+		if ( "skinIndex" in paint.i && BotUnlockItem( bot, paint.ref, titan ) )
+		{
+			int index = expect int( paint.i.skinIndex )
+			SetBotPersistentLoadoutValue( bot, "titan", slot, "skinIndex", index.tostring() )
+			return
+		}
+	}
+	string camo = BotPickRef( bot, eItemTypes.CAMO_SKIN_TITAN, titan )
+	if ( camo != "" )
+		SetBotPersistentLoadoutValue( bot, "titan", slot, "camoIndex", GetItemPersistenceId( camo, titan ).tostring() )
+}
+
+void function DecideTeamBots( entity player )
+{
+	if ( ( GAMETYPE == MARKED_FOR_DEATH || GAMETYPE == CAPTURE_THE_FLAG || GAMETYPE == LAST_TITAN_STANDING )
+		&& GetConVarBool( "play_against_bots" ) )
+		SetTeam( player, player.IsBot() ? TEAM_IMC : TEAM_MILITIA )
 }
 
 void function SpawnNBots(int amount, string name = "")
@@ -230,15 +489,6 @@ string function CodeCallBack_Test( entity bot ) {
 	return GetSoulPlayerSettings( soul )
 }
 
-float function distance( vector origin1, vector origin2 )
-{
-    float X1 = origin1.x
-    float Y1 = origin1.y
-    float X2 = origin2.x
-    float Y2 = origin2.y
-
-    return sqrt(pow(X1-X2, 2) + pow(Y1-Y2, 2) )
-}
 
 bool function TestScriptNavs(entity player, array<string> args) {
 	if ( !PlayerHasAdmin( player ) )
@@ -264,6 +514,7 @@ bool function TestScriptNavs(entity player, array<string> args) {
 	return true
 }
 
+#if OCTBOTS
 bool function TestScriptOct(entity player, array<string> args) {
 	if ( !PlayerHasAdmin( player ) )
 		return false
@@ -292,6 +543,7 @@ void function TestScriptOct_Threaded(vector start, vector end) {
 	}
 }
 
+#endif
 bool function TestScriptNavsRandom(entity player, array<string> args) {
 	if ( !PlayerHasAdmin( player ) )
 		return false
@@ -317,7 +569,7 @@ bool function NewTask(entity player, array<string> args) {
 
 	file.tasks.insert(0, [player.GetOrigin(), GetPlayerCrosshairOrigin( player )])
 
-	BotSpawn("TaskCompletor")
+	BotQueueSpawn( "TaskCompletor" )
 
 	return true
 }
@@ -348,7 +600,8 @@ void function killOnCompletion(entity bot, array<vector> task) {
 	OnThreadEnd(
 		function() : ( bot )
 		{
-			NSDisconnectPlayer( bot, "done" )
+			if ( IsValid( bot ) )
+				NSDisconnectPlayer( bot, "done" )
 		}
 	)
 
@@ -388,11 +641,12 @@ bool function SafePluginsReload(entity player, array<string> args) {
 
 void function SafePluginsReloadThreaded()
 {
-	SetConVarInt("bot_cmds_type", 0)
+	int previousType = GetConVarInt( "bot_cmds_type" )
+	SetConVarInt( "bot_cmds_type", 0 )
 	wait 0.1
-	ServerCommand("reload_plugins")
+	ServerCommand( "reload_plugins" )
 	wait 0.5
-	SetConVarInt("bot_cmds_type", 100)
+	SetConVarInt( "bot_cmds_type", previousType )
 }
 
 bool function PlayerHasAdmin( entity player )

@@ -234,6 +234,8 @@ pub fn cclient_connect_set_uid_hook(this: *mut CClient, unk1: *const c_void) {
     unsafe { CClientConnectSetUid.call(this, unk1) }
 
     if let Some(client) = unsafe { this.as_mut() } {
+        // Fake-client creation can start server scripts before returning to the spawn caller.
+        super::prepare_fake_client_persistence(client);
         set_stuff_on_join(client)
     }
 }
