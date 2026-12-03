@@ -14,6 +14,14 @@ const TITAN_EXTENTS: Vector3 = Vector3::new(200.0, 200.0, 500.0);
 const TARGET_EXTENTS: Vector3 = Vector3::new(200.0, 200.0, 500.0);
 const PATH_CAPACITY: usize = 256;
 
+fn traverse_flags(hull: Hull) -> u32 {
+    (JumpTypes::SmallObjectsCrossing.into_u32()
+        | JumpTypes::CratesTraversal.into_u32()
+        | JumpTypes::ShortWallTraversal.into_u32()
+        | JumpTypes::ShortJumpsAcrossSameLevel.into_u32())
+        * (hull == Hull::Human) as u32
+}
+
 #[derive(Error, Debug)]
 pub enum NavigationError {
     #[error("failed to find nearest poly, with start {0:?}({2}) and end {1:?}({3})")]
@@ -58,11 +66,7 @@ impl Navigation {
                 },
                 m_includeFlags: u16::MAX,
                 m_excludeFlags: 0,
-                m_traverseFlags: (JumpTypes::SmallObjectsCrossing.into_u32()
-                    | JumpTypes::CratesTraversal.into_u32()
-                    | JumpTypes::ShortWallTraversal.into_u32()
-                    | JumpTypes::ShortJumpsAcrossSameLevel.into_u32())
-                    * (hull == Hull::Human) as u32,
+                m_traverseFlags: traverse_flags(hull),
             },
             path: Vec::with_capacity(PATH_CAPACITY),
             path_points: Vec::with_capacity(PATH_CAPACITY),
@@ -76,12 +80,13 @@ impl Navigation {
     }
 
     pub fn switch_query(&mut self, hull: Hull) -> Option<()> {
+        self.query = generate_nav_query(hull, Some(&self.query))?;
         self.path.clear();
         self.path_points.clear();
-
-        self.query = generate_nav_query(hull, Some(&self.query))?;
+        self.end_point = None;
         self.extents = hull_to_extents(hull);
         self.hull = hull;
+        self.filter.m_traverseFlags = traverse_flags(hull);
 
         Some(())
     }
@@ -128,9 +133,10 @@ impl Navigation {
         }
 
         let mut path_size = 0;
-        let unk: i64 = 0;
 
         self.path.clear();
+        // The native query writes one traversal byte for each returned polygon.
+        let max_path = self.path.capacity().min(self.jump_types.len());
 
         unsafe {
             (dt_funcs.dtNavMeshQuery__findPath)(
@@ -141,19 +147,16 @@ impl Navigation {
                 &end,
                 &self.filter,
                 self.path.as_mut_ptr(),
-                (&unk as *const i64).cast(),
+                self.jump_types.as_mut_ptr(),
                 &mut path_size,
-                self.path.capacity() as i32,
+                max_path as i32,
             )
         };
 
-        unsafe {
-            self.path
-                .set_len(path_size.min(self.path.capacity() as u32) as usize)
-        };
+        unsafe { self.path.set_len((path_size as usize).min(max_path)) };
         self.path_points.clear();
 
-        if path_size == 0 {
+        if self.path.is_empty() {
             return Err(NavigationError::PathNotFound(start, end));
         }
 
@@ -167,7 +170,7 @@ impl Navigation {
                 &end,
                 self.path.as_ptr(),
                 self.jump_types.as_ptr(),
-                path_size as i32,
+                self.path.len() as i32,
                 self.straigth_path_points.as_mut_ptr(),
                 self.straigth_path_flags.as_mut_ptr(),
                 self.straigth_path.as_mut_ptr(),
@@ -179,21 +182,18 @@ impl Navigation {
             );
         }
 
-        if straight_size != 0 {
+        if straight_size > 0 {
             let straight_size = straight_size.min(self.path.capacity() as i32);
             unsafe {
-                self.jump_types.set_len(straight_size as usize);
                 self.straigth_path_jumps.set_len(straight_size as usize);
                 self.straigth_path_points.set_len(straight_size as usize);
                 self.straigth_path.set_len(straight_size as usize);
                 self.straigth_path_points.clone_into(&mut self.path_points);
-                self.path_points.push(end_point);
                 self.path_points.reverse();
                 self.straigth_path.clone_into(&mut self.path);
             }
-        } else if path_size == 1 {
-            self.path_points.push(start_point);
-            self.path_points.push(end_point);
+        } else if self.path.len() == 1 && ref_start == ref_end {
+            self.path_points.push(end);
         } else {
             let mut prev_point = start;
             self.path
@@ -281,12 +281,19 @@ fn generate_nav_query(hull: Hull, prev_query: Option<&dtNavMeshQuery>) -> Option
     let dt_funcs = RECAST_DETOUR.wait();
 
     unsafe {
-        (dt_funcs.ZeroOutdtNavMesh)(query.as_mut_ptr());
         let hull_index = (dt_funcs.GetNavMeshHullIndex)(hull as i32);
+        if hull_index < 0 || dt_funcs.nav_mesh.is_null() {
+            return None;
+        }
+        let mesh = *dt_funcs.nav_mesh.add(hull_index as usize);
+        if mesh.is_null() {
+            return None;
+        }
 
+        (dt_funcs.ZeroOutdtNavMesh)(query.as_mut_ptr());
         if (dt_funcs.dtNavMeshQuery__init)(
             query.as_mut_ptr(),
-            *dt_funcs.nav_mesh.add(hull_index as usize).as_ref()?,
+            mesh,
             2048,
         ) != 0x40000000
         {
